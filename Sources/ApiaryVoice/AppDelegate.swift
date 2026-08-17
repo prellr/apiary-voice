@@ -13,6 +13,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let hud = HUD()
     private let live = LiveTranscriber()
     private var liveStart: Task<Bool, Never>?
+    private let vad = VAD()
+    private var openMicOn = false
+    private var vadTalking = false
     private let speaker = Speaker()
     private var talkKey: HotKey?
     private var talkWithImageKey: HotKey?
@@ -53,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        vad.onEvent = { [weak self] ev in self?.vadEvent(ev) }
         hud.model.onDismiss = { [weak self] in
             self?.speaker.stop()
             self?.hud.model.phase = .idle
@@ -129,10 +133,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: open mic (Silero VAD decides turns; barge-in while speaking)
+
+    private func setOpenMic(_ on: Bool) {
+        openMicOn = on
+        if on {
+            Task {
+                do {
+                    try await vad.start()
+                    hud.model.phase = .idle
+                    hud.model.heard = ""; hud.model.reply = ""; hud.model.meta = "open mic — just talk"
+                    hud.show(); hud.hide(after: 3)
+                } catch {
+                    openMicOn = false
+                    flash("Open mic could not start: \(error.localizedDescription)")
+                }
+                updateStatusIcon(); rebuildMenu()
+            }
+        } else {
+            vad.stop()
+            if vadTalking { vadTalking = false; Task { _ = await live.stop() } }
+            if !live.isRunning { Mic.shared.stop() }
+            updateStatusIcon(); rebuildMenu()
+        }
+    }
+
+    private func vadEvent(_ ev: VAD.Event) {
+        guard openMicOn else { return }
+        Log.write("vad: \(ev) speaking=\(speaker.isSpeaking) talking=\(vadTalking) busy=\(busy)")
+        switch ev {
+        case .speechStart:
+            // Talking over the agent interrupts it (barge-in).
+            if speaker.isSpeaking { speaker.stop() }
+            guard !vadTalking, !busy, liveStart == nil else { return }
+            vadTalking = true
+            beginTalk(withImage: false, preroll: true)
+        case .speechEnd:
+            guard vadTalking else { return }
+            vadTalking = false
+            endTalk()
+        }
+    }
+
+    private func updateStatusIcon() {
+        statusItem.button?.image = NSImage(
+            systemSymbolName: openMicOn ? "waveform.circle.fill" : "waveform.circle",
+            accessibilityDescription: "apiary-voice")
+    }
+
     // MARK: talk
 
-    private func beginTalk(withImage: Bool) {
-        guard !busy else { return }
+    private func beginTalk(withImage: Bool, preroll: Bool = false) {
+        guard !busy, liveStart == nil else { return }
         speaker.stop()
         pendingImage = withImage ? Visual.clipboardImageAttachment() : nil
         hud.model.attachedImage = pendingImage != nil
@@ -147,7 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.hud.relayout()
         }
         liveStart = Task {
-            do { try await live.start(); return true } catch { flash(error.localizedDescription); return false }
+            do { try await live.start(withPreroll: preroll); return true } catch { flash(error.localizedDescription); return false }
         }
     }
 
@@ -272,6 +324,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         menu.addItem(withTitle: "Hold \(Settings.shared.talkCombo.display) to talk", action: nil, keyEquivalent: "")
         menu.addItem(withTitle: "Hold \(Settings.shared.talkWithImageCombo.display) to talk about clipboard image", action: nil, keyEquivalent: "")
+        let om = NSMenuItem(title: "Open mic (hands-free, Silero VAD)", action: #selector(toggleOpenMic), keyEquivalent: "m")
+        om.state = openMicOn ? .on : .off
+        om.target = self
+        menu.addItem(om)
         let sp = NSMenuItem(title: "Speak replies", action: #selector(toggleSpeak), keyEquivalent: "")
         sp.state = speakReplies ? .on : .off
         sp.target = self
@@ -362,6 +418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildMenu()
     }
     @objc private func toggleSpeak() { speakReplies.toggle(); rebuildMenu() }
+    @objc private func toggleOpenMic() { setOpenMic(!openMicOn) }
     @objc private func pickVoice(_ item: NSMenuItem) {
         speaker.voiceIdentifier = item.representedObject as? String
         rebuildMenu()

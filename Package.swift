@@ -8,9 +8,14 @@ import PackageDescription
 let package = Package(
     name: "apiary-voice",
     platforms: [.macOS("26.0")],
+    dependencies: [
+        // Silero VAD v5 as CoreML (Neural Engine), for open-mic turn detection.
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", from: "0.12.4"),
+    ],
     targets: [
         .executableTarget(
             name: "ApiaryVoice",
+            dependencies: [.product(name: "FluidAudio", package: "FluidAudio")],
             path: "Sources/ApiaryVoice",
             linkerSettings: [
                 .linkedFramework("Carbon"),

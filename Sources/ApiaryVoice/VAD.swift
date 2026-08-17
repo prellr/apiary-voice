@@ -1,0 +1,108 @@
+// Silero VAD v5 (via FluidAudio's CoreML port, ~2 MB on the Neural Engine)
+// deciding turns for open-mic mode: "speech started" and "speech ended"
+// events from a continuous mic stream. No key, no big model — the mic is
+// always on, but nothing leaves the Mac and nothing is transcribed until
+// the VAD says a human is talking.
+
+@preconcurrency import AVFoundation
+import FluidAudio
+import Foundation
+
+@MainActor
+final class VAD {
+    enum Event { case speechStart, speechEnd }
+    var onEvent: ((Event) -> Void)?
+    var onProbability: ((Float) -> Void)?
+
+    private var manager: VadManager?
+    private var sinkId: UUID?
+    private var chunker: Chunker?
+    private var consumer: Task<Void, Never>?
+    private(set) var isActive = false
+
+    /// Mic → 16 kHz mono float → 4096-sample (256 ms) chunks, on the audio
+    /// thread; chunks are handed to the async VAD consumer via a stream.
+    final class Chunker: @unchecked Sendable {
+        let converter: AVAudioConverter
+        let format: AVAudioFormat
+        let out: AsyncStream<[Float]>.Continuation
+        private var pending: [Float] = []
+        private let lock = NSLock()
+        init(converter: AVAudioConverter, format: AVAudioFormat, out: AsyncStream<[Float]>.Continuation) {
+            self.converter = converter; self.format = format; self.out = out
+        }
+        func feed(_ buffer: AVAudioPCMBuffer) {
+            let ratio = format.sampleRate / buffer.format.sampleRate
+            let frames = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 16
+            guard let conv = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
+            var err: NSError?
+            var consumed = false
+            converter.convert(to: conv, error: &err) { _, status in
+                if consumed { status.pointee = .noDataNow; return nil }
+                consumed = true; status.pointee = .haveData; return buffer
+            }
+            guard err == nil, conv.frameLength > 0, let ch = conv.floatChannelData?[0] else { return }
+            lock.lock()
+            pending.append(contentsOf: UnsafeBufferPointer(start: ch, count: Int(conv.frameLength)))
+            while pending.count >= 4096 {
+                let chunk = Array(pending[0..<4096])
+                pending.removeFirst(4096)
+                out.yield(chunk)
+            }
+            lock.unlock()
+        }
+    }
+
+    func start(minSilence: Double = 0.7) async throws {
+        if isActive { return }
+        if manager == nil {
+            manager = try await VadManager(config: VadConfig(defaultThreshold: 0.6))
+        }
+        let mic = Mic.shared
+        try mic.start()
+        guard let micFormat = mic.format,
+              let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
+              let conv = AVAudioConverter(from: micFormat, to: target)
+        else {
+            throw NSError(domain: "apiary-voice", code: 5,
+                          userInfo: [NSLocalizedDescriptionKey: "cannot convert mic audio for the VAD"])
+        }
+        let (stream, cont) = AsyncStream<[Float]>.makeStream(bufferingPolicy: .bufferingNewest(32))
+        let ch = Chunker(converter: conv, format: target, out: cont)
+        chunker = ch
+        sinkId = mic.addSink { buffer in ch.feed(buffer) }
+        isActive = true
+
+        let mgr = manager!
+        consumer = Task { [weak self] in
+            var state = await mgr.makeStreamState()
+            var seg = VadSegmentationConfig.default
+            seg.minSpeechDuration = 0.2
+            seg.minSilenceDuration = minSilence
+            for await chunk in stream {
+                if Task.isCancelled { break }
+                guard let result = try? await mgr.processStreamingChunk(chunk, state: state, config: seg,
+                                                                        returnSeconds: true, timeResolution: 2)
+                else { continue }
+                state = result.state
+                let p = result.probability
+                let ev = result.event
+                await MainActor.run {
+                    self?.onProbability?(p)
+                    if let e = ev {
+                        self?.onEvent?(e.kind == .speechStart ? .speechStart : .speechEnd)
+                    }
+                }
+            }
+        }
+    }
+
+    func stop() {
+        consumer?.cancel(); consumer = nil
+        chunker?.out.finish()
+        chunker = nil
+        if let id = sinkId { Mic.shared.removeSink(id) }
+        sinkId = nil
+        isActive = false
+    }
+}

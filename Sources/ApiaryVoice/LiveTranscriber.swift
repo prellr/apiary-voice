@@ -9,7 +9,9 @@ import Speech
 
 @MainActor
 final class LiveTranscriber {
-    private let engine = AVAudioEngine()
+    private var sinkId: UUID?
+    private var ownsMic = false
+    private var running = false
     private var analyzer: SpeechAnalyzer?
     private var transcriber: SpeechTranscriber?
     private var input: AsyncStream<AnalyzerInput>.Continuation?
@@ -21,9 +23,11 @@ final class LiveTranscriber {
     /// Called on the main actor with the running (volatile + final) text.
     var onPartial: ((String) -> Void)?
 
-    var isRunning: Bool { engine.isRunning }
+    var isRunning: Bool { running }
 
-    func start(locale: Locale = Locale(identifier: "en-US")) async throws {
+    /// `withPreroll`: feed the mic's recent audio first (open-mic mode,
+    /// where the VAD's speech-start fires a beat after you began talking).
+    func start(locale: Locale = Locale(identifier: "en-US"), withPreroll: Bool = false) async throws {
         // Volatile results = live partials; finals arrive as phrases settle.
         let t = SpeechTranscriber(locale: locale,
                                   transcriptionOptions: [],
@@ -61,10 +65,13 @@ final class LiveTranscriber {
 
         try await a.start(inputSequence: stream)
 
-        // Mic → converter → analyzer input.
-        let node = engine.inputNode
-        let micFormat = node.outputFormat(forBus: 0)
-        guard micFormat.sampleRate > 0, micFormat.channelCount > 0 else {
+        // Shared mic → converter → analyzer input.
+        let mic = Mic.shared
+        if !mic.isRunning {
+            try mic.start()
+            ownsMic = true
+        }
+        guard let micFormat = mic.format else {
             throw NSError(domain: "apiary-voice", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "no microphone input available"])
         }
@@ -74,12 +81,11 @@ final class LiveTranscriber {
         }
         let f = Feeder(converter: conv, format: fmt, input: cont)
         feeder = f
-        node.removeTap(onBus: 0)
-        node.installTap(onBus: 0, bufferSize: 2048, format: micFormat) { buffer, _ in
-            f.feed(buffer) // audio thread; the feeder owns everything it touches
+        if withPreroll {
+            for b in mic.preroll() { f.feed(b) }
         }
-        engine.prepare()
-        try engine.start()
+        sinkId = mic.addSink { buffer in f.feed(buffer) } // audio thread
+        running = true
         startedAt = Date()
     }
 
@@ -114,8 +120,11 @@ final class LiveTranscriber {
     /// Stop the mic, finish analysis, return the final transcript. Very
     /// short holds (< 300 ms) are treated as taps and return nil.
     func stop() async -> String? {
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        if let id = sinkId { Mic.shared.removeSink(id) }
+        sinkId = nil
+        if ownsMic { Mic.shared.stop() }
+        ownsMic = false
+        running = false
         let short = startedAt.map { Date().timeIntervalSince($0) < 0.3 } ?? true
         input?.finish()
         input = nil

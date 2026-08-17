@@ -12,6 +12,15 @@ and shown in the HUD. Voice never crosses the wire in either direction.
 **Hold ⌥⇧Space** to talk about the image on your clipboard — a screenshot, a
 copied picture — attached to the run so the agent can see it.
 
+**Open mic** (menu, ⌘M): no key at all. Silero VAD v5 (a 2 MB CoreML model
+on the Neural Engine, via FluidAudio) hears you start and stop; the
+streaming transcript sends itself at the end of your turn, and talking over
+the agent interrupts it (barge-in). Apple's voice processing (echo
+cancellation) keeps the agent from hearing itself through the speakers. A
+1.5 s pre-roll means the first syllable isn't lost while the transcriber
+spins up. Still nothing leaves the Mac until you've finished a sentence —
+and then only the words.
+
 ## What it is, in Apiary terms
 
 The companion is the **operator surface**: it authenticates to the host as
@@ -61,8 +70,7 @@ yet; the delivery half is ready).
 ## Layout
 
 `Sources/ApiaryVoice/`: `HotKey` (Carbon hold-to-talk, no Accessibility
-permission needed), `LiveTranscriber` (mic streamed into SpeechAnalyzer WHILE the key is held — words appear
-as you speak; the transcript is ready on release), `ApiaryClient` (discovery, roster, AG-UI SSE
+permission needed), `Mic` (one shared tap, fan-out sinks, pre-roll ring, echo cancellation), `LiveTranscriber` (mic streamed into SpeechAnalyzer while you talk — words appear as you speak), `VAD` (Silero v5 turn events for open mic), `ApiaryClient` (discovery, roster, AG-UI SSE
 run), `HUD` (non-activating floating panel), `Speaker`
 (AVSpeechSynthesizer), `Visual` (clipboard in, Downloads+Quick Look out), `Settings` (hotkey recorder + folder picker, UserDefaults),
 `AppDelegate` (composition root; callbacks flow one way).
