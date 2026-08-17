@@ -16,6 +16,13 @@ final class Settings: ObservableObject {
     @Published var talkWithImageCombo: HotKey.Combo { didSet { save("talkImageKey", talkWithImageCombo) } }
     @Published var downloadsFolder: URL { didSet { UserDefaults.standard.set(downloadsFolder.path, forKey: "downloads") } }
 
+    /// Reply voice: the system synthesizer, or a local Kokoro server
+    /// (OpenAI /v1/audio/speech shape) — better voices, still on this Mac.
+    enum VoiceEngine: String, CaseIterable { case system, kokoro }
+    @Published var voiceEngine: VoiceEngine { didSet { UserDefaults.standard.set(voiceEngine.rawValue, forKey: "voiceEngine") } }
+    @Published var kokoroURL: String { didSet { UserDefaults.standard.set(kokoroURL, forKey: "kokoroURL") } }
+    @Published var kokoroVoice: String { didSet { UserDefaults.standard.set(kokoroVoice, forKey: "kokoroVoice") } }
+
     /// Fired after either combo changes so the app can re-register.
     var onHotKeysChanged: (() -> Void)?
     /// True while a recorder is capturing — the app PAUSES its global
@@ -29,6 +36,9 @@ final class Settings: ObservableObject {
         talkWithImageCombo = Settings.load("talkImageKey") ?? .optionShiftSpace
         downloadsFolder = UserDefaults.standard.string(forKey: "downloads").map { URL(fileURLWithPath: $0) }
             ?? Settings.defaultDownloads
+        voiceEngine = VoiceEngine(rawValue: UserDefaults.standard.string(forKey: "voiceEngine") ?? "") ?? .system
+        kokoroURL = UserDefaults.standard.string(forKey: "kokoroURL") ?? "http://127.0.0.1:8880"
+        kokoroVoice = UserDefaults.standard.string(forKey: "kokoroVoice") ?? "af_heart"
     }
 
     static var defaultDownloads: URL {
@@ -195,6 +205,25 @@ struct SettingsView: View {
                 }
                 Text("Click a field, then press a key combination (⌃⌥T…) or tap a single modifier to hold on its own (right ⌥, fn — Talkify style; needs the Accessibility permission, which macOS will ask for). Escape cancels; Delete restores the default. Both are hold-to-talk: press to listen, release to send.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Reply voice") {
+                Picker("Engine", selection: $settings.voiceEngine) {
+                    Text("System voice (AVSpeechSynthesizer)").tag(Settings.VoiceEngine.system)
+                    Text("Kokoro — local server").tag(Settings.VoiceEngine.kokoro)
+                }
+                .pickerStyle(.radioGroup)
+                if settings.voiceEngine == .kokoro {
+                    LabeledContent("Server") {
+                        TextField("http://127.0.0.1:8880", text: $settings.kokoroURL)
+                            .textFieldStyle(.roundedBorder).frame(width: 220)
+                    }
+                    LabeledContent("Voice") {
+                        TextField("af_heart", text: $settings.kokoroVoice)
+                            .textFieldStyle(.roundedBorder).frame(width: 140)
+                    }
+                    Text("Start it with `services/kokoro/run.sh` in the Apiary repo. Voices: af_heart, af_bella, af_nova, am_adam, am_michael, bf_emma, bm_george… (GET /v1/audio/voices lists them). Kokoro-82M, Apache-2.0, runs on this Mac.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Section("Images the agent hands back") {
                 LabeledContent("Save to") {
