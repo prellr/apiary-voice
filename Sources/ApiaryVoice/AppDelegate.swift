@@ -16,6 +16,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let vad = VAD()
     private var openMicOn = false
     private var vadTalking = false
+    /// Who started the current listening session — decides who ends it.
+    /// hold: key release. tap/vad: Silero speechEnd (or a tap).
+    enum SessionKind { case hold, tap, vad }
+    private var sessionKind: SessionKind?
+    private var sessionVADTemporary = false
+    private var idleCancel: DispatchWorkItem?
     private var firstDeltaAt: Date?
     private var kokoroVoices: [String] = []
     private let speaker = Speaker()
@@ -104,11 +110,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// listening on; a lone tap while listening sends (so does tap-tap).
     private func wire(_ key: HotKey, mode: HotKey.Mode, withImage: Bool) {
         key.mode = mode
-        key.onPress = { [weak self] in self?.beginTalk(withImage: withImage) }
-        key.onRelease = { [weak self] in self?.endTalk() }
+        key.onPress = { [weak self] in self?.beginTalk(withImage: withImage, kind: .hold) }
+        key.onRelease = { [weak self] in if self?.sessionKind == .hold { self?.endTalk() } }
         key.onDoubleTap = { [weak self] in
             guard let self else { return }
-            if self.liveStart != nil { self.endTalk() } else { self.beginTalk(withImage: withImage) }
+            if self.liveStart != nil { self.endTalk() } else { self.beginTalk(withImage: withImage, kind: .tap) }
         }
         key.onSingleTap = { [weak self] in
             guard let self else { return }
@@ -190,27 +196,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         } else {
             vad.stop()
-            if vadTalking { vadTalking = false; Task { _ = await live.stop() } }
-            if !live.isRunning { Mic.shared.stop() }
+            if vadTalking { vadTalking = false; Task { _ = await live.stop(); self.settleMic() } }
+            settleMic()
             updateStatusIcon(); rebuildMenu()
         }
     }
 
     private func vadEvent(_ ev: VAD.Event) {
-        guard openMicOn else { return }
-        Log.write("vad: \(ev) speaking=\(speaker.isSpeaking) talking=\(vadTalking) busy=\(busy)")
+        Log.write("vad: \(ev) speaking=\(speaker.isSpeaking) session=\(String(describing: sessionKind)) busy=\(busy)")
         switch ev {
         case .speechStart:
+            idleCancel?.cancel(); idleCancel = nil
             // Talking over the agent interrupts it (barge-in).
             if speaker.isSpeaking { speaker.stop() }
-            guard !vadTalking, !busy, liveStart == nil else { return }
+            // A hands-free session (double-tap) is already listening; open
+            // mic starts one now.
+            guard openMicOn, !busy, liveStart == nil else { return }
             vadTalking = true
-            beginTalk(withImage: false, preroll: true)
+            beginTalk(withImage: false, preroll: true, kind: .vad)
         case .speechEnd:
-            guard vadTalking else { return }
+            // End of the human's turn ends any session that is not a HOLD
+            // (hold ends on key release; a pause mid-hold is not a turn end).
+            guard liveStart != nil, sessionKind != .hold else { return }
             vadTalking = false
             endTalk()
         }
+    }
+
+    /// Double-tap sessions borrow the VAD for end-of-turn even when open
+    /// mic is off; it's released after the turn.
+    private func ensureSessionVAD() {
+        guard !vad.isActive else { return }
+        sessionVADTemporary = true
+        Task {
+            do { try await vad.start() } catch { Log.write("vad: session start failed: \(error.localizedDescription)") }
+        }
+    }
+    private func releaseSessionVAD() {
+        guard sessionVADTemporary, !openMicOn else { return }
+        sessionVADTemporary = false
+        vad.stop()
+        settleMic()
+    }
+
+    /// Stop the shared mic when nothing is listening (the orange dot in the
+    /// menu bar should mean something).
+    private func settleMic() {
+        if !live.isRunning && !vad.isActive && Mic.shared.isRunning { Mic.shared.stop() }
     }
 
     private func updateStatusIcon() {
@@ -221,10 +253,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: talk
 
-    private func beginTalk(withImage: Bool, preroll: Bool = false) {
-        Log.write("talk: begin image=\(withImage) preroll=\(preroll) busy=\(busy) live=\(liveStart != nil)")
+    private func beginTalk(withImage: Bool, preroll: Bool = false, kind: SessionKind = .hold) {
+        Log.write("talk: begin kind=\(kind) image=\(withImage) preroll=\(preroll) busy=\(busy) live=\(liveStart != nil)")
         guard !busy, liveStart == nil else { return }
+        sessionKind = kind
         speaker.stop()
+        if kind == .tap {
+            ensureSessionVAD()
+            // Nobody spoke: cancel rather than listen forever.
+            let w = DispatchWorkItem { [weak self] in
+                guard let self, self.sessionKind == .tap, self.liveStart != nil else { return }
+                Log.write("talk: idle cancel")
+                self.cancelTalk()
+            }
+            idleCancel = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: w)
+        }
         pendingImage = withImage ? Visual.clipboardImageAttachment() : nil
         hud.model.attachedImage = pendingImage != nil
         if withImage && pendingImage == nil { flash("No image on the clipboard."); return }
@@ -242,9 +286,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func cancelTalk() {
+        guard let starting = liveStart else { return }
+        liveStart = nil
+        sessionKind = nil
+        Task {
+            _ = await starting.value
+            _ = await live.stop()
+            hud.model.phase = .idle
+            hud.model.meta = "no speech heard"
+            hud.hide(after: 1.5)
+            releaseSessionVAD()
+            settleMic()
+        }
+    }
+
     private func endTalk() {
         guard let starting = liveStart else { return }
         liveStart = nil
+        idleCancel?.cancel(); idleCancel = nil
+        let endedKind = sessionKind
+        sessionKind = nil
+        defer { if endedKind == .tap { releaseSessionVAD() } }
         // The desktop's port and token change on every launch — re-read
         // discovery before each run so a restarted host is picked up.
         refreshHostIfMoved()
@@ -262,6 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // the last phrase (tens of ms), not a full pass.
             let stopped = await live.stop()
             Log.write("talk: end → transcript=\(stopped.map { "\"\($0)\"" } ?? "nil")")
+            settleMic()
             guard let text = stopped, !text.isEmpty else {
                 // A quick tap (or silence) is the dismiss gesture: stop
                 // speaking, drop the panel.
@@ -315,6 +379,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                  attachments: image.map { [$0] } ?? [], onEvent: progress, onDelta: onDelta)
                 }
                 let secs = Date().timeIntervalSince(started)
+                Log.write(String(format: "talk: reply %d chars in %.1fs (%@); speaking=%@ engine=%@",
+                                 result.text.count, secs, result.model ?? "?", wantSpeech ? "yes" : "no",
+                                 Settings.shared.voiceEngine.rawValue))
                 lastReply = result.text
                 hud.model.reply = result.text.isEmpty ? "(no reply)" : result.text
                 var meta = String(format: "%.1fs", secs)
