@@ -36,12 +36,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.image = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: "apiary-voice")
         rebuildMenu()
 
-        talkKey = HotKey(.optionSpace)
-        talkKey?.onPress = { [weak self] in self?.beginTalk(withImage: false) }
-        talkKey?.onRelease = { [weak self] in self?.endTalk() }
-        talkWithImageKey = HotKey(.optionShiftSpace)
-        talkWithImageKey?.onPress = { [weak self] in self?.beginTalk(withImage: true) }
-        talkWithImageKey?.onRelease = { [weak self] in self?.endTalk() }
+        registerHotKeys()
+        Settings.shared.onHotKeysChanged = { [weak self] in
+            self?.registerHotKeys()
+            self?.rebuildMenu()
+        }
 
         speaker.onFinished = { [weak self] in
             guard let self else { return }
@@ -51,6 +50,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         connect()
         Recorder.requestMicAccess { ok in
             Task { @MainActor in if !ok { self.flash("Microphone access is off — enable it in System Settings → Privacy → Microphone.") } }
+        }
+    }
+
+    private func registerHotKeys() {
+        talkKey?.unregister()
+        talkWithImageKey?.unregister()
+        let s = Settings.shared
+        talkKey = HotKey(s.talkCombo)
+        talkKey?.onPress = { [weak self] in self?.beginTalk(withImage: false) }
+        talkKey?.onRelease = { [weak self] in self?.endTalk() }
+        // A second key equal to the first would shadow it — skip it then.
+        if s.talkWithImageCombo != s.talkCombo {
+            talkWithImageKey = HotKey(s.talkWithImageCombo)
+            talkWithImageKey?.onPress = { [weak self] in self?.beginTalk(withImage: true) }
+            talkWithImageKey?.onRelease = { [weak self] in self?.endTalk() }
+        } else {
+            talkWithImageKey = nil
         }
     }
 
@@ -215,8 +231,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Hold \(HotKey.Combo.optionSpace.display) to talk", action: nil, keyEquivalent: "")
-        menu.addItem(withTitle: "Hold \(HotKey.Combo.optionShiftSpace.display) to talk about clipboard image", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "Hold \(Settings.shared.talkCombo.display) to talk", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "Hold \(Settings.shared.talkWithImageCombo.display) to talk about clipboard image", action: nil, keyEquivalent: "")
         let sp = NSMenuItem(title: "Speak replies", action: #selector(toggleSpeak), keyEquivalent: "")
         sp.state = speakReplies ? .on : .off
         sp.target = self
@@ -242,6 +258,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stop.target = self
         menu.addItem(stop)
         menu.addItem(.separator())
+        let prefs = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        prefs.target = self
+        menu.addItem(prefs)
         menu.addItem(withTitle: "Quit apiary-voice", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
     }
@@ -262,4 +281,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSPasteboard.general.setString(lastReply, forType: .string)
     }
     @objc private func stopSpeaking() { speaker.stop() }
+    @objc private func openSettings() { SettingsWindow.shared.show() }
 }

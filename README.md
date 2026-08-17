@@ -42,6 +42,12 @@ First launch asks for microphone access. Pick an agent from the menu-bar
 menu (ratified agents only; the active one is chosen by default). Toggle
 "Speak replies", pick a voice, copy the last reply, stop speaking.
 
+**Settings…** (⌘,) records both hotkeys live (click, press a combination
+with at least one modifier; Escape cancels, Delete restores the default —
+any key + modifiers works, since the app uses Carbon hotkeys) and picks the
+folder that delivered images are saved to (default `~/Downloads/apiary-
+voice/`). Changes apply immediately.
+
 Remote host: `APIARY_VOICE_HOST=https://… APIARY_VOICE_TOKEN=…` (NIP-98
 signing for hosts in nip98 mode is on the roadmap).
 
@@ -58,5 +64,5 @@ yet; the delivery half is ready).
 permission needed), `Recorder` (mic → CAF while held), `Transcriber`
 (SpeechAnalyzer, on-device), `ApiaryClient` (discovery, roster, AG-UI SSE
 run), `HUD` (non-activating floating panel), `Speaker`
-(AVSpeechSynthesizer), `Visual` (clipboard in, Downloads+Quick Look out),
+(AVSpeechSynthesizer), `Visual` (clipboard in, Downloads+Quick Look out), `Settings` (hotkey recorder + folder picker, UserDefaults),
 `AppDelegate` (composition root; callbacks flow one way).

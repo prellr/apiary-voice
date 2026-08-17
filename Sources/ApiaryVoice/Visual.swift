@@ -40,8 +40,10 @@ enum Visual {
         return RunAttachment(kind: "image", media_type: "image/jpeg", base64: jpeg.base64EncodedString())
     }
 
-    /// Save bytes to ~/Downloads/apiary-voice/ and open with Quick Look.
+    /// Save bytes to the configured folder (default ~/Downloads/apiary-
+    /// voice/) and open with Quick Look.
     @discardableResult
+    @MainActor
     static func deliverImage(_ data: Data, mediaType: String, hint: String = "reply") -> URL? {
         let ext: String = switch mediaType {
         case "image/png": "png"
@@ -49,8 +51,7 @@ enum Visual {
         case "image/gif": "gif"
         default: "jpg"
         }
-        let dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("apiary-voice", isDirectory: true)
+        let dir = Settings.shared.downloadsFolder
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let f = DateFormatter()
         f.dateFormat = "yyyyMMdd-HHmmss"
