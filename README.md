@@ -1,0 +1,62 @@
+# apiary-voice
+
+A voice companion for [Apiary](https://github.com/prellr/apiary) agents,
+shaped like a dictation app: a menu-bar icon, a key you hold to talk, and
+nothing else on screen but a small glance panel.
+
+**Hold ⌥Space, speak, release.** Your words are transcribed *on this Mac*
+(Apple's on-device speech, macOS 26), sent as text to the agent through the
+Apiary host's governed run endpoint, and the reply comes back spoken aloud
+and shown in the HUD. Voice never crosses the wire in either direction.
+
+**Hold ⌥⇧Space** to talk about the image on your clipboard — a screenshot, a
+copied picture — attached to the run so the agent can see it.
+
+## What it is, in Apiary terms
+
+The companion is the **operator surface**: it authenticates to the host as
+you (the desktop's per-launch token locally), so what you say is an
+*instruction*, unlike a chat mention, which the agent treats as data. Same
+agent, same signed log, same budget — a different door. Runs are tagged
+`task_class: voice`, so a manifest routing rule can send spoken exchanges to
+a fast model:
+
+```yaml
+routing:
+  rules:
+    - when: task.class == "voice"
+      use: fast
+```
+
+## Run it
+
+Requires macOS 26 on Apple Silicon and a running Apiary desktop (it writes
+`~/.apiary/desktop.json`, which is how the companion finds the host).
+
+```bash
+./scripts/bundle.sh
+open build/apiary-voice.app
+```
+
+First launch asks for microphone access. Pick an agent from the menu-bar
+menu (ratified agents only; the active one is chosen by default). Toggle
+"Speak replies", pick a voice, copy the last reply, stop speaking.
+
+Remote host: `APIARY_VOICE_HOST=https://… APIARY_VOICE_TOKEN=…` (NIP-98
+signing for hosts in nip98 mode is on the roadmap).
+
+## Visual out
+
+Text always shows in the HUD beside the spoken reply — some answers cannot
+be spoken. Any image an agent hands back is saved to `~/Downloads/apiary-
+voice/` and opened in Quick Look immediately (agents don't produce images
+yet; the delivery half is ready).
+
+## Layout
+
+`Sources/ApiaryVoice/`: `HotKey` (Carbon hold-to-talk, no Accessibility
+permission needed), `Recorder` (mic → CAF while held), `Transcriber`
+(SpeechAnalyzer, on-device), `ApiaryClient` (discovery, roster, AG-UI SSE
+run), `HUD` (non-activating floating panel), `Speaker`
+(AVSpeechSynthesizer), `Visual` (clipboard in, Downloads+Quick Look out),
+`AppDelegate` (composition root; callbacks flow one way).

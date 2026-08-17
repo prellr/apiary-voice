@@ -1,0 +1,239 @@
+// The composition root. Callbacks flow one way from here; state lives in
+// the HUD model. Hold ⌥Space to talk; ⌥⇧Space to talk about the image on
+// your clipboard. Release → transcribe locally → governed run → HUD text
+// + spoken reply.
+
+import AppKit
+import AVFoundation
+import Foundation
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem!
+    private let hud = HUD()
+    private let recorder = Recorder()
+    private let speaker = Speaker()
+    private var talkKey: HotKey?
+    private var talkWithImageKey: HotKey?
+    private var client: ApiaryClient?
+    private var agents: [AgentInfo] = []
+    private var pendingImage: RunAttachment?
+    private var busy = false
+    private var lastReply: String = ""
+
+    private var selectedNpub: String? {
+        get { UserDefaults.standard.string(forKey: "agent") }
+        set { UserDefaults.standard.set(newValue, forKey: "agent") }
+    }
+    private var speakReplies: Bool {
+        get { UserDefaults.standard.object(forKey: "speak") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "speak") }
+    }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.button?.image = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: "apiary-voice")
+        rebuildMenu()
+
+        talkKey = HotKey(.optionSpace)
+        talkKey?.onPress = { [weak self] in self?.beginTalk(withImage: false) }
+        talkKey?.onRelease = { [weak self] in self?.endTalk() }
+        talkWithImageKey = HotKey(.optionShiftSpace)
+        talkWithImageKey?.onPress = { [weak self] in self?.beginTalk(withImage: true) }
+        talkWithImageKey?.onRelease = { [weak self] in self?.endTalk() }
+
+        speaker.onFinished = { [weak self] in
+            guard let self else { return }
+            if case .speaking = self.hud.model.phase { self.hud.model.phase = .idle }
+            self.hud.hide(after: 6)
+        }
+        connect()
+        Recorder.requestMicAccess { ok in
+            Task { @MainActor in if !ok { self.flash("Microphone access is off — enable it in System Settings → Privacy → Microphone.") } }
+        }
+    }
+
+    // MARK: host
+
+    private func connect() {
+        guard let host = ApiaryClient.discover() else {
+            client = nil
+            hud.model.agentName = "no host"
+            rebuildMenu()
+            return
+        }
+        client = ApiaryClient(host: host)
+        Task {
+            do {
+                agents = try await client!.agents().filter { $0.ratified }
+                if selectedNpub == nil || !agents.contains(where: { $0.npub == selectedNpub }) {
+                    selectedNpub = agents.first(where: { $0.active })?.npub ?? agents.first?.npub
+                }
+                hud.model.agentName = currentAgent?.name ?? "agent"
+                rebuildMenu()
+            } catch {
+                flash("Could not read the agent roster: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private var currentAgent: AgentInfo? { agents.first { $0.npub == selectedNpub } }
+
+    // MARK: talk
+
+    private func beginTalk(withImage: Bool) {
+        guard !busy else { return }
+        speaker.stop()
+        pendingImage = withImage ? Visual.clipboardImageAttachment() : nil
+        hud.model.attachedImage = pendingImage != nil
+        if withImage && pendingImage == nil { flash("No image on the clipboard."); return }
+        do {
+            try recorder.start()
+            hud.model.phase = .listening
+            hud.model.heard = ""
+            hud.model.reply = ""
+            hud.model.meta = ""
+            hud.show()
+        } catch {
+            flash(error.localizedDescription)
+        }
+    }
+
+    private func endTalk() {
+        guard recorder.isRecording else { return }
+        guard let url = recorder.stop() else {
+            hud.model.phase = .idle
+            hud.hide(after: 0.6)
+            return
+        }
+        guard let client, let npub = selectedNpub else {
+            flash(ClientError.noHost.localizedDescription)
+            return
+        }
+        busy = true
+        hud.model.phase = .transcribing
+        let image = pendingImage
+        pendingImage = nil
+        Task {
+            defer { busy = false }
+            do {
+                let text = try await Transcriber.transcribe(file: url)
+                guard !text.isEmpty else {
+                    hud.model.phase = .idle; hud.hide(after: 0.8); return
+                }
+                hud.model.heard = text
+                hud.model.phase = .thinking("")
+                hud.relayout()
+                let started = Date()
+                let result = try await client.run(
+                    npub: npub, task: text, taskClass: "voice",
+                    attachments: image.map { [$0] } ?? []
+                ) { [weak self] ev in
+                    Task { @MainActor in self?.hud.model.phase = .thinking(ev == "thinking" ? "" : ev) }
+                }
+                let secs = Date().timeIntervalSince(started)
+                lastReply = result.text
+                hud.model.reply = result.text.isEmpty ? "(no reply)" : result.text
+                var meta = String(format: "%.1fs", secs)
+                if let m = result.model { meta += " · \(m)" }
+                if let i = result.inputTokens, let o = result.outputTokens { meta += " · \(i)+\(o) tok" }
+                hud.model.meta = meta
+                hud.model.attachedImage = false
+                hud.relayout()
+                if speakReplies, !result.text.isEmpty {
+                    hud.model.phase = .speaking
+                    speaker.speak(result.text)
+                } else {
+                    hud.model.phase = .idle
+                    hud.hide(after: 8)
+                }
+                rebuildMenu()
+            } catch {
+                hud.model.phase = .error
+                hud.model.reply = error.localizedDescription
+                hud.relayout()
+                hud.hide(after: 8)
+            }
+        }
+    }
+
+    private func flash(_ message: String) {
+        hud.model.phase = .error
+        hud.model.heard = ""
+        hud.model.reply = message
+        hud.show()
+        hud.relayout()
+        hud.hide(after: 5)
+    }
+
+    // MARK: menu
+
+    private func rebuildMenu() {
+        let menu = NSMenu()
+        let hostLine = client.map { "Host: \($0.host.url.absoluteString)" } ?? "Host: not found"
+        menu.addItem(withTitle: hostLine, action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "Reconnect", action: #selector(reconnect), keyEquivalent: "r").target = self
+        menu.addItem(.separator())
+
+        if agents.isEmpty {
+            menu.addItem(withTitle: "No ratified agents", action: nil, keyEquivalent: "")
+        } else {
+            for a in agents {
+                let item = NSMenuItem(title: "\(a.name)\(a.active ? "" : "  (inactive)")",
+                                      action: #selector(pickAgent(_:)), keyEquivalent: "")
+                item.representedObject = a.npub
+                item.state = a.npub == selectedNpub ? .on : .off
+                item.target = self
+                menu.addItem(item)
+            }
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Hold \(HotKey.Combo.optionSpace.display) to talk", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "Hold \(HotKey.Combo.optionShiftSpace.display) to talk about clipboard image", action: nil, keyEquivalent: "")
+        let sp = NSMenuItem(title: "Speak replies", action: #selector(toggleSpeak), keyEquivalent: "")
+        sp.state = speakReplies ? .on : .off
+        sp.target = self
+        menu.addItem(sp)
+        let voices = NSMenu()
+        for v in AVSpeechSynthesisVoice.speechVoices().filter({ $0.language.hasPrefix("en") })
+            .sorted(by: { $0.name < $1.name }) {
+            let it = NSMenuItem(title: "\(v.name) (\(v.language))", action: #selector(pickVoice(_:)), keyEquivalent: "")
+            it.representedObject = v.identifier
+            it.state = v.identifier == speaker.voiceIdentifier ? .on : .off
+            it.target = self
+            voices.addItem(it)
+        }
+        let voiceItem = NSMenuItem(title: "Voice", action: nil, keyEquivalent: "")
+        voiceItem.submenu = voices
+        menu.addItem(voiceItem)
+        menu.addItem(.separator())
+        let copy = NSMenuItem(title: "Copy last reply", action: #selector(copyLast), keyEquivalent: "c")
+        copy.target = self
+        copy.isEnabled = !lastReply.isEmpty
+        menu.addItem(copy)
+        let stop = NSMenuItem(title: "Stop speaking", action: #selector(stopSpeaking), keyEquivalent: ".")
+        stop.target = self
+        menu.addItem(stop)
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit apiary-voice", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        statusItem.menu = menu
+    }
+
+    @objc private func reconnect() { connect() }
+    @objc private func pickAgent(_ item: NSMenuItem) {
+        selectedNpub = item.representedObject as? String
+        hud.model.agentName = currentAgent?.name ?? "agent"
+        rebuildMenu()
+    }
+    @objc private func toggleSpeak() { speakReplies.toggle(); rebuildMenu() }
+    @objc private func pickVoice(_ item: NSMenuItem) {
+        speaker.voiceIdentifier = item.representedObject as? String
+        rebuildMenu()
+    }
+    @objc private func copyLast() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lastReply, forType: .string)
+    }
+    @objc private func stopSpeaking() { speaker.stop() }
+}
