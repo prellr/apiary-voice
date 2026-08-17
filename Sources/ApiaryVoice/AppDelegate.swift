@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let live = LiveTranscriber()
     private var liveStart: Task<Bool, Never>?
     private let vad = VAD()
+    private let events = EventStream()
     private var openMicOn = false
     private var vadTalking = false
     /// Who started the current listening session — decides who ends it.
@@ -77,6 +78,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         connect()
         loadKokoroVoices()
+        // Live subscription: routines that deliver to `companion` are spoken here.
+        events.onEvent = { [weak self] ev in self?.hostEvent(ev) }
+        events.onStatus = { [weak self] _ in self?.rebuildMenu() }
+        events.start()
         // Debug: APIARY_VOICE_OPENMIC=1 turns open mic on at launch (so a
         // terminal run can reproduce startup problems without the menu).
         if ProcessInfo.processInfo.environment["APIARY_VOICE_OPENMIC"] == "1" {
@@ -172,6 +177,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case (.some, nil): client = nil; rebuildMenu()
         case (.some(let a), .some(let b)):
             if a.url != b.url || a.token != b.token { connect() }
+        }
+    }
+
+    // MARK: host events (routines → companion)
+
+    private func hostEvent(_ ev: [String: Any]) {
+        guard let type = ev["type"] as? String else { return }
+        switch type {
+        case "routine.delivered":
+            let text = (ev["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            let routine = ev["routine"] as? String ?? "routine"
+            let agent = agents.first { $0.npub == (ev["npub"] as? String ?? "") }?.name ?? "agent"
+            Log.write("events: routine.delivered \(agent)/\(routine) \(text.count) chars")
+            // Don't talk over the human: if a session is open, show only.
+            hud.model.heard = ""
+            hud.model.reply = text
+            hud.model.meta = "\(agent) · routine \(routine)"
+            hud.model.agentName = agent
+            hud.model.phase = .speaking
+            lastReply = text
+            hud.show(); hud.relayout()
+            if speakReplies, liveStart == nil, !busy {
+                speaker.speak(text)
+            } else {
+                hud.model.phase = .idle
+                hud.hide(after: 12)
+            }
+        default:
+            break
         }
     }
 
@@ -435,7 +470,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func rebuildMenu() {
         let menu = NSMenu()
-        let hostLine = client.map { "Host: \($0.host.url.absoluteString)" } ?? "Host: not found"
+        let hostLine = (client.map { "Host: \($0.host.url.absoluteString)" } ?? "Host: not found") + (events.connected ? " · events live" : "")
         menu.addItem(withTitle: hostLine, action: nil, keyEquivalent: "")
         menu.addItem(withTitle: "Reconnect", action: #selector(reconnect), keyEquivalent: "r").target = self
         menu.addItem(.separator())
