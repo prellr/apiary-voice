@@ -57,7 +57,10 @@ final class Mic {
         // suppression on the input. Without it, open-mic mode hears the
         // agent's own reply through the speakers and barges in on itself.
         // Must be set before the engine starts; it changes the tap format.
-        if !node.isVoiceProcessingEnabled {
+        // APIARY_VOICE_NO_AEC=1 disables it (debug: lets speaker-played
+        // audio reach the mic so the pipeline can be tested without a human).
+        let wantAEC = ProcessInfo.processInfo.environment["APIARY_VOICE_NO_AEC"] != "1"
+        if wantAEC, !node.isVoiceProcessingEnabled {
             try? node.setVoiceProcessingEnabled(true)
         }
         let fmt = node.outputFormat(forBus: 0)
@@ -65,7 +68,8 @@ final class Mic {
             throw NSError(domain: "apiary-voice", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "no microphone input available"])
         }
-        format = fmt
+        // Consumers see mono at the device rate (what the tap emits).
+        format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: fmt.sampleRate, channels: 1, interleaved: false)
         hub.prerollLimitFrames = AVAudioFrameCount(prerollSeconds * fmt.sampleRate)
         let h = hub
         node.removeTap(onBus: 0)
@@ -83,19 +87,28 @@ final class Mic {
         engine.stop()
     }
 
-    /// Realtime-queue tap: copy the buffer (the tap reuses its own) and
-    /// hand it to the hub. Nonisolated on purpose — see start().
+    /// Realtime-queue tap: reduce to MONO (channel 0 — on a multi-channel
+    /// interface, or after voice processing, that is the voice) at the
+    /// device rate, and hand the copy to the hub. Downstream converters
+    /// then only resample; AVAudioConverter's N→1 channel mapping was
+    /// failing silently on a 9-channel device and starving everyone.
+    /// Nonisolated on purpose — see start().
     nonisolated private static func tapBlock(_ h: Hub) -> AVAudioNodeTapBlock {
         return { buffer, _ in
-            guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return }
-            copy.frameLength = buffer.frameLength
             let n = Int(buffer.frameLength)
-            for ch in 0..<Int(buffer.format.channelCount) {
-                if let src = buffer.floatChannelData?[ch], let dst = copy.floatChannelData?[ch] {
-                    dst.update(from: src, count: n)
-                } else if let src = buffer.int16ChannelData?[ch], let dst = copy.int16ChannelData?[ch] {
-                    dst.update(from: src, count: n)
-                }
+            guard n > 0,
+                  let monoFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: buffer.format.sampleRate,
+                                              channels: 1, interleaved: false),
+                  let copy = AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: buffer.frameLength),
+                  let dst = copy.floatChannelData?[0]
+            else { return }
+            copy.frameLength = buffer.frameLength
+            if let src = buffer.floatChannelData?[0] {
+                dst.update(from: src, count: n)
+            } else if let src = buffer.int16ChannelData?[0] {
+                for i in 0..<n { dst[i] = Float(src[i]) / 32768.0 }
+            } else {
+                return
             }
             h.push(copy)
         }

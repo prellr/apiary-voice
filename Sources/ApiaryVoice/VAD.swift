@@ -28,6 +28,8 @@ final class VAD {
         let out: AsyncStream<[Float]>.Continuation
         private var pending: [Float] = []
         private let lock = NSLock()
+        private var reported = 0
+        private var chunks = 0
         init(converter: AVAudioConverter, format: AVAudioFormat, out: AsyncStream<[Float]>.Continuation) {
             self.converter = converter; self.format = format; self.out = out
         }
@@ -41,12 +43,17 @@ final class VAD {
                 if consumed { status.pointee = .noDataNow; return nil }
                 consumed = true; status.pointee = .haveData; return buffer
             }
-            guard err == nil, conv.frameLength > 0, let ch = conv.floatChannelData?[0] else { return }
+            guard err == nil, conv.frameLength > 0, let ch = conv.floatChannelData?[0] else {
+                if reported < 3 { reported += 1; Log.write("vad: convert failed: \(err?.localizedDescription ?? "no frames") in=\(buffer.format)") }
+                return
+            }
             lock.lock()
             pending.append(contentsOf: UnsafeBufferPointer(start: ch, count: Int(conv.frameLength)))
             while pending.count >= 4096 {
                 let chunk = Array(pending[0..<4096])
                 pending.removeFirst(4096)
+                chunks += 1
+                if chunks == 1 { Log.write("vad: first chunk reached the model") }
                 out.yield(chunk)
             }
             lock.unlock()

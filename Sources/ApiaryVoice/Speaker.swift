@@ -39,6 +39,9 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
     private var queue: [Task<Data?, Never>] = []
     private var playing = false
     private var streamOpen = false
+    /// Bumped by stop()/beginStream(); a pump awaiting a fetch that finds
+    /// the generation moved on must not touch the (new) queue.
+    private var generation = 0
 
     /// Begin a streamed reply: subsequent `feed` calls add text.
     func beginStream() {
@@ -104,10 +107,11 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
     private func pumpQueue() {
         guard !playing, let next = queue.first else { return }
         playing = true
+        let gen = generation
         Task { [weak self] in
             let data = await next.value
-            guard let self else { return }
-            self.queue.removeFirst()
+            guard let self, self.generation == gen else { return } // stopped meanwhile
+            if !self.queue.isEmpty { self.queue.removeFirst() }
             if let d = data, let p = try? AVAudioPlayer(data: d) {
                 p.delegate = self
                 self.player = p
@@ -152,6 +156,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
     }
 
     func stop() {
+        generation &+= 1
         if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
         kokoroTask?.cancel(); kokoroTask = nil
         for t in queue { t.cancel() }

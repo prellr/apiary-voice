@@ -28,6 +28,11 @@ final class LiveTranscriber {
     /// `withPreroll`: feed the mic's recent audio first (open-mic mode,
     /// where the VAD's speech-start fires a beat after you began talking).
     func start(locale: Locale = Locale(identifier: "en-US"), withPreroll: Bool = false) async throws {
+        // "Short tap" is measured from the REQUEST, not from when the
+        // analyzer finished spinning up (~1s) — a VAD-triggered turn that
+        // ends 1.2s after speech began is a real utterance, not a tap.
+        startedAt = Date()
+        let t0 = Date()
         // Volatile results = live partials; finals arrive as phrases settle.
         let t = SpeechTranscriber(locale: locale,
                                   transcriptionOptions: [],
@@ -86,7 +91,7 @@ final class LiveTranscriber {
         }
         sinkId = mic.addSink { buffer in f.feed(buffer) } // audio thread
         running = true
-        startedAt = Date()
+        Log.write(String(format: "transcriber: live after %.2fs (preroll=%@)", Date().timeIntervalSince(t0), withPreroll ? "yes" : "no"))
     }
 
     /// Owns the conversion path used from the audio thread — the

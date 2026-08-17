@@ -222,6 +222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: talk
 
     private func beginTalk(withImage: Bool, preroll: Bool = false) {
+        Log.write("talk: begin image=\(withImage) preroll=\(preroll) busy=\(busy) live=\(liveStart != nil)")
         guard !busy, liveStart == nil else { return }
         speaker.stop()
         pendingImage = withImage ? Visual.clipboardImageAttachment() : nil
@@ -259,7 +260,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             // Transcription ran WHILE the key was held; this only settles
             // the last phrase (tens of ms), not a full pass.
-            guard let text = await live.stop(), !text.isEmpty else {
+            let stopped = await live.stop()
+            Log.write("talk: end → transcript=\(stopped.map { "\"\($0)\"" } ?? "nil")")
+            guard let text = stopped, !text.isEmpty else {
                 // A quick tap (or silence) is the dismiss gesture: stop
                 // speaking, drop the panel.
                 speaker.stop()
@@ -331,6 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 rebuildMenu()
             } catch {
+                Log.write("talk: run error: \(error.localizedDescription)")
                 hud.model.phase = .error
                 hud.model.reply = error.localizedDescription
                 hud.relayout()
