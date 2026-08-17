@@ -41,6 +41,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.registerHotKeys()
             self?.rebuildMenu()
         }
+        // While a recorder captures, the global hotkeys must be OFF or the
+        // system swallows the very combo being recorded.
+        Settings.shared.onRecordingChanged = { [weak self] recording in
+            if recording {
+                self?.talkKey?.unregister(); self?.talkKey = nil
+                self?.talkWithImageKey?.unregister(); self?.talkWithImageKey = nil
+            } else {
+                self?.registerHotKeys()
+            }
+        }
 
         speaker.onFinished = { [weak self] in
             guard let self else { return }

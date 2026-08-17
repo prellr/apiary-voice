@@ -18,6 +18,11 @@ final class Settings: ObservableObject {
 
     /// Fired after either combo changes so the app can re-register.
     var onHotKeysChanged: (() -> Void)?
+    /// True while a recorder is capturing — the app PAUSES its global
+    /// hotkeys, otherwise pressing the current combo is swallowed by the
+    /// system before the window ever sees it.
+    @Published var recording = false { didSet { onRecordingChanged?(recording) } }
+    var onRecordingChanged: ((Bool) -> Void)?
 
     private init() {
         talkCombo = Settings.load("talkKey") ?? .optionSpace
@@ -67,7 +72,14 @@ struct ShortcutRecorder: NSViewRepresentable {
         var combo: HotKey.Combo = .optionSpace { didSet { needsDisplay = true } }
         var defaultCombo: HotKey.Combo = .optionSpace
         var onChange: ((HotKey.Combo) -> Void)?
-        private var recording = false { didSet { needsDisplay = true } }
+        private var monitor: Any?
+        private var recording = false {
+            didSet {
+                needsDisplay = true
+                Settings.shared.recording = recording
+                if recording { installMonitor() } else { removeMonitor() }
+            }
+        }
 
         override var acceptsFirstResponder: Bool { true }
         override var intrinsicContentSize: NSSize { NSSize(width: 160, height: 26) }
@@ -77,12 +89,30 @@ struct ShortcutRecorder: NSViewRepresentable {
             recording.toggle()
         }
         override func resignFirstResponder() -> Bool { recording = false; return true }
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil { recording = false }
+        }
 
-        override func keyDown(with event: NSEvent) {
-            guard recording else { super.keyDown(with: event); return }
-            if event.keyCode == UInt16(kVK_Escape) { recording = false; return }
+        /// A local monitor sees every key event this app receives, before
+        /// the responder chain — robust to SwiftUI hosting stealing focus.
+        private func installMonitor() {
+            removeMonitor()
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] ev in
+                guard let self, self.recording else { return ev }
+                if ev.type == .flagsChanged { self.needsDisplay = true; return ev }
+                return self.handle(ev) ? nil : ev
+            }
+        }
+        private func removeMonitor() {
+            if let m = monitor { NSEvent.removeMonitor(m) }
+            monitor = nil
+        }
+
+        /// Returns true when the event was consumed.
+        private func handle(_ event: NSEvent) -> Bool {
+            if event.keyCode == UInt16(kVK_Escape) { recording = false; return true }
             if event.keyCode == UInt16(kVK_Delete) || event.keyCode == UInt16(kVK_ForwardDelete) {
-                combo = defaultCombo; onChange?(combo); recording = false; return
+                combo = defaultCombo; onChange?(combo); recording = false; return true
             }
             let f = event.modifierFlags.intersection([.command, .option, .control, .shift])
             var mods: UInt32 = 0
@@ -90,12 +120,15 @@ struct ShortcutRecorder: NSViewRepresentable {
             if f.contains(.option) { mods |= UInt32(optionKey) }
             if f.contains(.control) { mods |= UInt32(controlKey) }
             if f.contains(.shift) { mods |= UInt32(shiftKey) }
-            guard mods != 0 else { NSSound.beep(); return } // a bare key would eat normal typing
+            guard mods != 0 else { NSSound.beep(); return true } // a bare key would eat normal typing
             combo = HotKey.Combo(keyCode: UInt32(event.keyCode), modifiers: mods)
             onChange?(combo)
             recording = false
+            return true
         }
-        override func flagsChanged(with event: NSEvent) { needsDisplay = true }
+        override func keyDown(with event: NSEvent) {
+            if !recording { super.keyDown(with: event) }
+        }
 
         override func draw(_ dirtyRect: NSRect) {
             let r = bounds.insetBy(dx: 0.5, dy: 0.5)
