@@ -61,8 +61,8 @@ yet; the delivery half is ready).
 ## Layout
 
 `Sources/ApiaryVoice/`: `HotKey` (Carbon hold-to-talk, no Accessibility
-permission needed), `Recorder` (mic → CAF while held), `Transcriber`
-(SpeechAnalyzer, on-device), `ApiaryClient` (discovery, roster, AG-UI SSE
+permission needed), `LiveTranscriber` (mic streamed into SpeechAnalyzer WHILE the key is held — words appear
+as you speak; the transcript is ready on release), `ApiaryClient` (discovery, roster, AG-UI SSE
 run), `HUD` (non-activating floating panel), `Speaker`
 (AVSpeechSynthesizer), `Visual` (clipboard in, Downloads+Quick Look out), `Settings` (hotkey recorder + folder picker, UserDefaults),
 `AppDelegate` (composition root; callbacks flow one way).

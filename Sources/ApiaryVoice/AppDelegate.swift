@@ -11,7 +11,8 @@ import Foundation
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let hud = HUD()
-    private let recorder = Recorder()
+    private let live = LiveTranscriber()
+    private var liveStart: Task<Bool, Never>?
     private let speaker = Speaker()
     private var talkKey: HotKey?
     private var talkWithImageKey: HotKey?
@@ -63,7 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.hud.hide(after: 6)
         }
         connect()
-        Recorder.requestMicAccess { ok in
+        LiveTranscriber.requestMicAccess { ok in
             Task { @MainActor in if !ok { self.flash("Microphone access is off — enable it in System Settings → Privacy → Microphone.") } }
         }
     }
@@ -136,46 +137,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pendingImage = withImage ? Visual.clipboardImageAttachment() : nil
         hud.model.attachedImage = pendingImage != nil
         if withImage && pendingImage == nil { flash("No image on the clipboard."); return }
-        do {
-            try recorder.start()
-            hud.model.phase = .listening
-            hud.model.heard = ""
-            hud.model.reply = ""
-            hud.model.meta = ""
-            hud.show()
-        } catch {
-            flash(error.localizedDescription)
+        hud.model.phase = .listening
+        hud.model.heard = ""
+        hud.model.reply = ""
+        hud.model.meta = ""
+        hud.show()
+        live.onPartial = { [weak self] text in
+            self?.hud.model.heard = text
+            self?.hud.relayout()
+        }
+        liveStart = Task {
+            do { try await live.start(); return true } catch { flash(error.localizedDescription); return false }
         }
     }
 
     private func endTalk() {
-        guard recorder.isRecording else { return }
-        guard let url = recorder.stop() else {
-            // A quick tap (no real utterance) is the dismiss gesture:
-            // stop speaking, drop the panel.
-            speaker.stop()
-            hud.model.phase = .idle
-            hud.hide()
-            return
-        }
+        guard let starting = liveStart else { return }
+        liveStart = nil
         // The desktop's port and token change on every launch — re-read
         // discovery before each run so a restarted host is picked up.
         refreshHostIfMoved()
-        guard let client, let npub = selectedNpub else {
-            flash(ClientError.noHost.localizedDescription)
-            return
-        }
-        busy = true
-        hud.model.phase = .transcribing
         let image = pendingImage
         pendingImage = nil
+        busy = true
+        hud.model.phase = .transcribing
         Task {
             defer { busy = false }
+            // A release can beat the analyzer spin-up; wait for it.
+            guard await starting.value, live.isRunning else {
+                hud.model.phase = .idle; hud.hide(); return
+            }
+            // Transcription ran WHILE the key was held; this only settles
+            // the last phrase (tens of ms), not a full pass.
+            guard let text = await live.stop(), !text.isEmpty else {
+                // A quick tap (or silence) is the dismiss gesture: stop
+                // speaking, drop the panel.
+                speaker.stop()
+                hud.model.phase = .idle
+                hud.hide()
+                return
+            }
+            guard let client, let npub = selectedNpub else {
+                flash(ClientError.noHost.localizedDescription)
+                return
+            }
             do {
-                let text = try await Transcriber.transcribe(file: url)
-                guard !text.isEmpty else {
-                    hud.model.phase = .idle; hud.hide(after: 0.8); return
-                }
                 hud.model.heard = text
                 hud.model.phase = .thinking("")
                 hud.relayout()
