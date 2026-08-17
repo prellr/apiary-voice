@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var openMicOn = false
     private var vadTalking = false
     private var firstDeltaAt: Date?
+    private var kokoroVoices: [String] = []
     private let speaker = Speaker()
     private var talkKey: HotKey?
     private var talkWithImageKey: HotKey?
@@ -69,6 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.hud.hide(after: 6)
         }
         connect()
+        loadKokoroVoices()
         // Debug: APIARY_VOICE_OPENMIC=1 turns open mic on at launch (so a
         // terminal run can reproduce startup problems without the menu).
         if ProcessInfo.processInfo.environment["APIARY_VOICE_OPENMIC"] == "1" {
@@ -140,6 +142,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var currentAgent: AgentInfo? { agents.first { $0.npub == selectedNpub } }
+
+    /// Kokoro's voice list (GET /v1/audio/voices), cached for the menu.
+    private func loadKokoroVoices() {
+        let base = Settings.shared.kokoroURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: base + "/v1/audio/voices") else { return }
+        Task { [weak self] in
+            var req = URLRequest(url: url); req.timeoutInterval = 3
+            guard let (data, _) = try? await URLSession.shared.data(for: req),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let list = obj["voices"] as? [String] else { return }
+            await MainActor.run { self?.kokoroVoices = list; self?.rebuildMenu() }
+        }
+    }
 
     /// Cheap: one small file read. Swaps the client if the host moved
     /// (new port/token after a desktop relaunch) or appeared/vanished.
@@ -405,6 +420,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// voices, which is what "the voice options are terrible" looks like.
     private func buildVoiceMenu() -> NSMenu {
         let voices = NSMenu()
+        let st = Settings.shared
+        // --- Kokoro (local server) — checked when it is the active engine
+        let kokoroOn = st.voiceEngine == .kokoro
+        let kh = NSMenuItem(title: kokoroOn ? "Kokoro — local server (active)" : "Kokoro — local server", action: nil, keyEquivalent: "")
+        kh.isEnabled = false
+        voices.addItem(kh)
+        let list = kokoroVoices.isEmpty
+            ? ["af_heart", "af_bella", "af_nova", "af_sarah", "am_adam", "am_michael", "bf_emma", "bm_george"]
+            : kokoroVoices
+        for v in list {
+            let it = NSMenuItem(title: "   \(Self.kokoroLabel(v))", action: #selector(pickKokoroVoice(_:)), keyEquivalent: "")
+            it.representedObject = v
+            it.state = (kokoroOn && v == st.kokoroVoice) ? .on : .off
+            it.target = self
+            voices.addItem(it)
+        }
+        voices.addItem(.separator())
+        // --- System voices, in a submenu, checked only when system is the engine
+        let sysOn = st.voiceEngine == .system
         let all = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
         let isNovelty = { (v: AVSpeechSynthesisVoice) in
             v.identifier.hasPrefix("com.apple.speech.synthesis.voice.") || v.identifier.contains(".eloquence.")
@@ -418,31 +452,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let q = v.quality == .premium ? " · Premium" : v.quality == .enhanced ? " · Enhanced" : ""
             let it = NSMenuItem(title: "\(v.name) (\(v.language))\(q)", action: #selector(pickVoice(_:)), keyEquivalent: "")
             it.representedObject = v.identifier
-            it.state = v.identifier == speaker.voiceIdentifier ? .on : .off
+            it.state = (sysOn && v.identifier == speaker.voiceIdentifier) ? .on : .off
             it.target = self
             return it
         }
+        let sys = NSMenu()
         if good.isEmpty {
             let none = NSMenuItem(title: "No Enhanced/Premium voices installed", action: nil, keyEquivalent: "")
             none.isEnabled = false
-            voices.addItem(none)
+            sys.addItem(none)
         } else {
-            good.forEach { voices.addItem(item($0)) }
+            good.forEach { sys.addItem(item($0)) }
         }
         let dl = NSMenuItem(title: "Download better voices…", action: #selector(openVoiceDownloads), keyEquivalent: "")
         dl.target = self
-        voices.addItem(dl)
-        voices.addItem(.separator())
-        plain.forEach { voices.addItem(item($0)) }
+        sys.addItem(dl)
+        sys.addItem(.separator())
+        plain.forEach { sys.addItem(item($0)) }
         if !novelty.isEmpty {
             let sub = NSMenu()
             novelty.forEach { sub.addItem(item($0)) }
             let nov = NSMenuItem(title: "Novelty", action: nil, keyEquivalent: "")
             nov.submenu = sub
-            voices.addItem(.separator())
-            voices.addItem(nov)
+            sys.addItem(.separator())
+            sys.addItem(nov)
         }
+        let sysItem = NSMenuItem(title: sysOn ? "System voice (active)" : "System voice", action: nil, keyEquivalent: "")
+        sysItem.submenu = sys
+        voices.addItem(sysItem)
         return voices
+    }
+
+    /// "af_heart" → "Heart (American, female)".
+    static func kokoroLabel(_ id: String) -> String {
+        let parts = id.split(separator: "_", maxSplits: 1).map(String.init)
+        guard parts.count == 2, parts[0].count == 2 else { return id }
+        let accent = parts[0].first == "b" ? "British" : "American"
+        let gender = parts[0].last == "m" ? "male" : "female"
+        return "\(parts[1].capitalized) (\(accent), \(gender))"
+    }
+
+    @objc private func pickKokoroVoice(_ item: NSMenuItem) {
+        guard let v = item.representedObject as? String else { return }
+        Settings.shared.kokoroVoice = v
+        Settings.shared.voiceEngine = .kokoro
+        rebuildMenu()
     }
 
     /// System Settings → Accessibility → Spoken Content, where "System
@@ -469,6 +523,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleOpenMic() { setOpenMic(!openMicOn) }
     @objc private func pickVoice(_ item: NSMenuItem) {
         speaker.voiceIdentifier = item.representedObject as? String
+        Settings.shared.voiceEngine = .system
         rebuildMenu()
     }
     @objc private func copyLast() {
