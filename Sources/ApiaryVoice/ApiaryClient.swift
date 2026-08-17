@@ -100,7 +100,8 @@ final class ApiaryClient: Sendable {
     /// gets coarse progress ("thinking", "tool: name") for the HUD.
     func run(npub: String, task: String, taskClass: String = "voice",
              attachments: [RunAttachment] = [],
-             onEvent: @escaping @Sendable (String) -> Void) async throws -> RunResult {
+             onEvent: @escaping @Sendable (String) -> Void,
+             onDelta: (@Sendable (String) -> Void)? = nil) async throws -> RunResult {
         struct Body: Encodable { let task: String; let `class`: String; let attachments: [RunAttachment] }
         let body = try JSONEncoder().encode(Body(task: task, class: taskClass, attachments: attachments))
         let req = request("/api/agents/\(npub)/run", method: "POST", body: body)
@@ -126,7 +127,9 @@ final class ApiaryClient: Sendable {
                 result.toolCalls.append(name)
                 onEvent("tool: \(name)")
             case "TEXT_MESSAGE_CONTENT":
-                result.text += ev["delta"] as? String ?? ""
+                let d = ev["delta"] as? String ?? ""
+                result.text += d
+                if !d.isEmpty { onDelta?(d) }
             case "CUSTOM":
                 if let v = ev["value"] as? [String: Any] {
                     result.model = v["model"] as? String

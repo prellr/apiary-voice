@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let vad = VAD()
     private var openMicOn = false
     private var vadTalking = false
+    private var firstDeltaAt: Date?
     private let speaker = Speaker()
     private var talkKey: HotKey?
     private var talkWithImageKey: HotKey?
@@ -248,10 +249,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let progress: @Sendable (String) -> Void = { [weak self] ev in
                     Task { @MainActor in self?.hud.model.phase = .thinking(ev == "thinking" ? "" : ev) }
                 }
+                // Streaming: the reply text grows in the HUD as it arrives
+                // and the speaker starts on the first full sentence — the
+                // ear hears sentence one while the model is still writing.
+                let wantSpeech = speakReplies
+                firstDeltaAt = nil
+                if wantSpeech { speaker.beginStream() }
+                let onDelta: @Sendable (String) -> Void = { [weak self] d in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        if self.firstDeltaAt == nil {
+                            self.firstDeltaAt = Date()
+                            self.hud.model.reply = ""
+                            self.hud.model.phase = wantSpeech ? .speaking : .thinking("")
+                        }
+                        self.hud.model.reply += d
+                        self.hud.relayout()
+                        if wantSpeech { self.speaker.feed(d) }
+                    }
+                }
                 let result: RunResult
                 do {
                     result = try await client.run(npub: npub, task: Self.voiceTask(text), taskClass: "voice",
-                                                  attachments: image.map { [$0] } ?? [], onEvent: progress)
+                                                  attachments: image.map { [$0] } ?? [], onEvent: progress, onDelta: onDelta)
                 } catch let e as URLError where e.code == .cannotConnectToHost || e.code == .networkConnectionLost {
                     // Host restarted between discovery and run: re-read
                     // discovery and try once more before giving up.
@@ -259,21 +279,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let retry = ApiaryClient(host: fresh)
                     self.client = retry
                     result = try await retry.run(npub: npub, task: Self.voiceTask(text), taskClass: "voice",
-                                                 attachments: image.map { [$0] } ?? [], onEvent: progress)
+                                                 attachments: image.map { [$0] } ?? [], onEvent: progress, onDelta: onDelta)
                 }
                 let secs = Date().timeIntervalSince(started)
                 lastReply = result.text
                 hud.model.reply = result.text.isEmpty ? "(no reply)" : result.text
                 var meta = String(format: "%.1fs", secs)
+                if let f = firstDeltaAt { meta = String(format: "first word %.1fs · ", f.timeIntervalSince(started)) + meta }
                 if let m = result.model { meta += " · \(m)" }
                 if let i = result.inputTokens, let o = result.outputTokens { meta += " · \(i)+\(o) tok" }
                 hud.model.meta = meta
                 hud.model.attachedImage = false
                 hud.relayout()
-                if speakReplies, !result.text.isEmpty {
+                if wantSpeech, !result.text.isEmpty {
                     hud.model.phase = .speaking
-                    speaker.speak(result.text)
+                    speaker.endStream() // speaks the tail; onFinished hides the HUD
                 } else {
+                    speaker.stop()
                     hud.model.phase = .idle
                     hud.hide(after: 8)
                 }
