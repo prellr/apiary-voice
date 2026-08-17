@@ -68,6 +68,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.hud.hide(after: 6)
         }
         connect()
+        // Debug: APIARY_VOICE_OPENMIC=1 turns open mic on at launch (so a
+        // terminal run can reproduce startup problems without the menu).
+        if ProcessInfo.processInfo.environment["APIARY_VOICE_OPENMIC"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.setOpenMic(true) }
+        }
         LiveTranscriber.requestMicAccess { ok in
             Task { @MainActor in if !ok { self.flash("Microphone access is off — enable it in System Settings → Privacy → Microphone.") } }
         }
@@ -138,9 +143,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setOpenMic(_ on: Bool) {
         openMicOn = on
         if on {
+            Log.write("openmic: starting")
             Task {
                 do {
                     try await vad.start()
+                    Log.write("openmic: vad started")
                     hud.model.phase = .idle
                     hud.model.heard = ""; hud.model.reply = ""; hud.model.meta = "open mic — just talk"
                     hud.show(); hud.hide(after: 3)

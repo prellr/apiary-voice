@@ -69,8 +69,24 @@ final class Mic {
         hub.prerollLimitFrames = AVAudioFrameCount(prerollSeconds * fmt.sampleRate)
         let h = hub
         node.removeTap(onBus: 0)
-        node.installTap(onBus: 0, bufferSize: 2048, format: fmt) { buffer, _ in
-            // Copy: the tap reuses its buffer; sinks and pre-roll keep ours.
+        // The tap runs on AVFoundation's realtime queue. Because Mic is
+        // @MainActor, a closure written here is inferred main-actor-
+        // isolated and TRAPS when called off-actor (dispatch_assert_queue).
+        // Hand the tap a nonisolated function that touches only the Hub.
+        node.installTap(onBus: 0, bufferSize: 2048, format: fmt, block: Mic.tapBlock(h))
+        engine.prepare()
+        try engine.start()
+    }
+
+    func stop() {
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+    }
+
+    /// Realtime-queue tap: copy the buffer (the tap reuses its own) and
+    /// hand it to the hub. Nonisolated on purpose — see start().
+    nonisolated private static func tapBlock(_ h: Hub) -> AVAudioNodeTapBlock {
+        return { buffer, _ in
             guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return }
             copy.frameLength = buffer.frameLength
             let n = Int(buffer.frameLength)
@@ -83,13 +99,6 @@ final class Mic {
             }
             h.push(copy)
         }
-        engine.prepare()
-        try engine.start()
-    }
-
-    func stop() {
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
     }
 
     /// Register a sink; returns a token for `removeSink`.

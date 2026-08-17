@@ -56,10 +56,13 @@ final class VAD {
     func start(minSilence: Double = 0.7) async throws {
         if isActive { return }
         if manager == nil {
+            Log.write("vad: loading VadManager (first use downloads the CoreML model)")
             manager = try await VadManager(config: VadConfig(defaultThreshold: 0.6))
+            Log.write("vad: VadManager ready")
         }
         let mic = Mic.shared
         try mic.start()
+        Log.write("vad: mic started fmt=\(String(describing: mic.format))")
         guard let micFormat = mic.format,
               let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
               let conv = AVAudioConverter(from: micFormat, to: target)
