@@ -2,6 +2,8 @@
 // press AND release without Accessibility/Input-Monitoring permission
 // (unlike NSEvent global monitors / CGEvent taps). Default ⌥Space.
 
+import AppKit
+import ApplicationServices
 import Carbon
 import Foundation
 
@@ -9,10 +11,20 @@ import Foundation
 final class HotKey {
     struct Combo: Equatable {
         var keyCode: UInt32
-        var modifiers: UInt32   // Carbon modifier mask (optionKey, shiftKey, cmdKey, controlKey)
+        /// Carbon modifier mask (optionKey, shiftKey, cmdKey, controlKey).
+        /// ZERO means "modifier-only": `keyCode` is itself a modifier key
+        /// (right ⌥, fn, …) held on its own — the Talkify style. That
+        /// path uses a global flags monitor and needs Accessibility.
+        var modifiers: UInt32
         static let optionSpace = Combo(keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey))
         static let optionShiftSpace = Combo(keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey | shiftKey))
+        static let rightOption = Combo(keyCode: UInt32(kVK_RightOption), modifiers: 0)
+        static let fnKey = Combo(keyCode: UInt32(kVK_Function), modifiers: 0)
+
+        var isModifierOnly: Bool { modifiers == 0 }
+
         var display: String {
+            if isModifierOnly { return Combo.modifierKeyName(keyCode) }
             var s = ""
             if modifiers & UInt32(controlKey) != 0 { s += "⌃" }
             if modifiers & UInt32(optionKey) != 0 { s += "⌥" }
@@ -20,6 +32,40 @@ final class HotKey {
             if modifiers & UInt32(cmdKey) != 0 { s += "⌘" }
             s += Combo.keyName(keyCode)
             return s
+        }
+
+        /// The modifier keys that can be held alone, by virtual key code.
+        static let modifierKeyCodes: Set<UInt32> = [
+            UInt32(kVK_Command), UInt32(kVK_RightCommand),
+            UInt32(kVK_Shift), UInt32(kVK_RightShift),
+            UInt32(kVK_Option), UInt32(kVK_RightOption),
+            UInt32(kVK_Control), UInt32(kVK_RightControl),
+            UInt32(kVK_Function),
+        ]
+        static func modifierKeyName(_ code: UInt32) -> String {
+            switch Int(code) {
+            case kVK_Command: return "left ⌘"
+            case kVK_RightCommand: return "right ⌘"
+            case kVK_Shift: return "left ⇧"
+            case kVK_RightShift: return "right ⇧"
+            case kVK_Option: return "left ⌥"
+            case kVK_RightOption: return "right ⌥"
+            case kVK_Control: return "left ⌃"
+            case kVK_RightControl: return "right ⌃"
+            case kVK_Function: return "fn"
+            default: return "key\(code)"
+            }
+        }
+        /// The NSEvent flag a modifier key code sets.
+        static func flag(for code: UInt32) -> NSEvent.ModifierFlags {
+            switch Int(code) {
+            case kVK_Command, kVK_RightCommand: return .command
+            case kVK_Shift, kVK_RightShift: return .shift
+            case kVK_Option, kVK_RightOption: return .option
+            case kVK_Control, kVK_RightControl: return .control
+            case kVK_Function: return .function
+            default: return []
+            }
         }
         static func keyName(_ code: UInt32) -> String {
             switch Int(code) {
@@ -80,16 +126,61 @@ final class HotKey {
         self.combo = combo
         self.id = HotKey.nextId
         HotKey.nextId += 1
-        HotKey.installHandlerOnce()
         HotKey.registry[id] = self
-        let hk = EventHotKeyID(signature: OSType(0x4150_4956), id: id) // 'APIV'
-        RegisterEventHotKey(combo.keyCode, combo.modifiers, hk, GetApplicationEventTarget(), 0, &ref)
+        if combo.isModifierOnly {
+            HotKey.installFlagsMonitorsOnce()
+        } else {
+            HotKey.installHandlerOnce()
+            let hk = EventHotKeyID(signature: OSType(0x4150_4956), id: id) // 'APIV'
+            RegisterEventHotKey(combo.keyCode, combo.modifiers, hk, GetApplicationEventTarget(), 0, &ref)
+        }
     }
 
     func unregister() {
         if let r = ref { UnregisterEventHotKey(r) }
         ref = nil
         HotKey.registry[id] = nil
+    }
+
+    // MARK: modifier-only (flags monitor; needs Accessibility for the
+    // global half — without it only presses inside our own windows arrive)
+
+    private static var flagsMonitorsInstalled = false
+    private static var held: Set<UInt32> = []
+
+    static var accessibilityTrusted: Bool { AXIsProcessTrusted() }
+
+    /// Ask macOS for Accessibility (shows the system prompt once).
+    static func requestAccessibility() {
+        // The literal key string sidesteps the non-Sendable global.
+        let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+    }
+
+    private static func installFlagsMonitorsOnce() {
+        guard !flagsMonitorsInstalled else { return }
+        flagsMonitorsInstalled = true
+        let handle: (NSEvent) -> Void = { ev in
+            let code = UInt32(ev.keyCode)
+            guard Combo.modifierKeyCodes.contains(code) else { return }
+            let down = ev.modifierFlags.contains(Combo.flag(for: code))
+            Task { @MainActor in
+                let was = held.contains(code)
+                if down && !was {
+                    held.insert(code)
+                    for hk in registry.values where hk.combo.isModifierOnly && hk.combo.keyCode == code {
+                        hk.onPress?()
+                    }
+                } else if !down && was {
+                    held.remove(code)
+                    for hk in registry.values where hk.combo.isModifierOnly && hk.combo.keyCode == code {
+                        hk.onRelease?()
+                    }
+                }
+            }
+        }
+        NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: handle)
+        NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { ev in handle(ev); return ev }
     }
 
     private static func installHandlerOnce() {

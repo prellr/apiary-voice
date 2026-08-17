@@ -67,6 +67,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         talkKey?.unregister()
         talkWithImageKey?.unregister()
         let s = Settings.shared
+        if (s.talkCombo.isModifierOnly || s.talkWithImageCombo.isModifierOnly), !HotKey.accessibilityTrusted {
+            HotKey.requestAccessibility()
+            flash("Holding a single modifier key needs Accessibility access — allow apiary-voice in System Settings → Privacy & Security → Accessibility, then relaunch.")
+        }
         talkKey = HotKey(s.talkCombo)
         talkKey?.onPress = { [weak self] in self?.beginTalk(withImage: false) }
         talkKey?.onRelease = { [weak self] in self?.endTalk() }
@@ -247,17 +251,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sp.state = speakReplies ? .on : .off
         sp.target = self
         menu.addItem(sp)
-        let voices = NSMenu()
-        for v in AVSpeechSynthesisVoice.speechVoices().filter({ $0.language.hasPrefix("en") })
-            .sorted(by: { $0.name < $1.name }) {
-            let it = NSMenuItem(title: "\(v.name) (\(v.language))", action: #selector(pickVoice(_:)), keyEquivalent: "")
-            it.representedObject = v.identifier
-            it.state = v.identifier == speaker.voiceIdentifier ? .on : .off
-            it.target = self
-            voices.addItem(it)
-        }
         let voiceItem = NSMenuItem(title: "Voice", action: nil, keyEquivalent: "")
-        voiceItem.submenu = voices
+        voiceItem.submenu = buildVoiceMenu()
         menu.addItem(voiceItem)
         menu.addItem(.separator())
         let copy = NSMenuItem(title: "Copy last reply", action: #selector(copyLast), keyEquivalent: "c")
@@ -273,6 +268,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(prefs)
         menu.addItem(withTitle: "Quit apiary-voice", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
+    }
+
+    /// Quality first, novelties out of the way. Apple ships the good
+    /// voices (Enhanced / Premium: Ava, Zoe, Evan, Tom, Samantha Enhanced…)
+    /// as downloads; without them the menu is compact defaults + gag
+    /// voices, which is what "the voice options are terrible" looks like.
+    private func buildVoiceMenu() -> NSMenu {
+        let voices = NSMenu()
+        let all = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
+        let isNovelty = { (v: AVSpeechSynthesisVoice) in
+            v.identifier.hasPrefix("com.apple.speech.synthesis.voice.") || v.identifier.contains(".eloquence.")
+        }
+        let good = all.filter { $0.quality != .default }.sorted {
+            $0.quality.rawValue != $1.quality.rawValue ? $0.quality.rawValue > $1.quality.rawValue : $0.name < $1.name
+        }
+        let plain = all.filter { $0.quality == .default && !isNovelty($0) }.sorted { $0.name < $1.name }
+        let novelty = all.filter { $0.quality == .default && isNovelty($0) }.sorted { $0.name < $1.name }
+        func item(_ v: AVSpeechSynthesisVoice) -> NSMenuItem {
+            let q = v.quality == .premium ? " · Premium" : v.quality == .enhanced ? " · Enhanced" : ""
+            let it = NSMenuItem(title: "\(v.name) (\(v.language))\(q)", action: #selector(pickVoice(_:)), keyEquivalent: "")
+            it.representedObject = v.identifier
+            it.state = v.identifier == speaker.voiceIdentifier ? .on : .off
+            it.target = self
+            return it
+        }
+        if good.isEmpty {
+            let none = NSMenuItem(title: "No Enhanced/Premium voices installed", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            voices.addItem(none)
+        } else {
+            good.forEach { voices.addItem(item($0)) }
+        }
+        let dl = NSMenuItem(title: "Download better voices…", action: #selector(openVoiceDownloads), keyEquivalent: "")
+        dl.target = self
+        voices.addItem(dl)
+        voices.addItem(.separator())
+        plain.forEach { voices.addItem(item($0)) }
+        if !novelty.isEmpty {
+            let sub = NSMenu()
+            novelty.forEach { sub.addItem(item($0)) }
+            let nov = NSMenuItem(title: "Novelty", action: nil, keyEquivalent: "")
+            nov.submenu = sub
+            voices.addItem(.separator())
+            voices.addItem(nov)
+        }
+        return voices
+    }
+
+    /// System Settings → Accessibility → Spoken Content, where "System
+    /// voice → Manage Voices…" downloads Enhanced/Premium voices. Once
+    /// installed they appear at the top of the Voice menu automatically.
+    @objc private func openVoiceDownloads() {
+        let candidates = [
+            "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?SpokenContent",
+            "x-apple.systempreferences:com.apple.preference.universalaccess?SpokenContent",
+        ]
+        for c in candidates {
+            if let u = URL(string: c), NSWorkspace.shared.open(u) { break }
+        }
+        flash("In Spoken Content: System voice → Manage Voices… → download an Enhanced or Premium voice (Ava, Zoe, Evan, Tom, Samantha). It appears at the top of the Voice menu when done.")
     }
 
     @objc private func reconnect() { connect() }

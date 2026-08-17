@@ -26,5 +26,14 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+# Sign with a STABLE identity when one exists so TCC grants (mic,
+# Accessibility) survive rebuilds — an ad-hoc signature changes every build
+# and macOS treats each as a new app. Developer ID > Apple Development > ad-hoc.
+IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | grep -v REVOKED | grep -oE '"Developer ID Application: [^"]+"' | head -1 | tr -d '"')
+[ -z "$IDENTITY" ] && IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | grep -v REVOKED | grep -oE '"Apple Development: [^"]+"' | head -1 | tr -d '"')
+if [ -n "$IDENTITY" ]; then
+  codesign --force --sign "$IDENTITY" --identifier wine.wisco.apiary-voice "$APP" >/dev/null 2>&1 && echo "signed: $IDENTITY" || codesign --force --sign - "$APP" >/dev/null 2>&1
+else
+  codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+fi
 echo "built $APP"

@@ -73,6 +73,7 @@ struct ShortcutRecorder: NSViewRepresentable {
         var defaultCombo: HotKey.Combo = .optionSpace
         var onChange: ((HotKey.Combo) -> Void)?
         private var monitor: Any?
+        private var pendingModifier: UInt32?
         private var recording = false {
             didSet {
                 needsDisplay = true
@@ -85,10 +86,15 @@ struct ShortcutRecorder: NSViewRepresentable {
         override var intrinsicContentSize: NSSize { NSSize(width: 160, height: 26) }
 
         override func mouseDown(with event: NSEvent) {
-            window?.makeFirstResponder(self)
+            // Recording is NOT tied to first-responder status: SwiftUI's
+            // focus engine reclaims first responder at will, which used
+            // to flip recording off before a key arrived. The monitor is
+            // the whole mechanism; the window just needs to be key.
+            NSApp.activate(ignoringOtherApps: true)
+            window?.makeKeyAndOrderFront(nil)
             recording.toggle()
+            Log.write("recorder: mouseDown → recording=\(recording)")
         }
-        override func resignFirstResponder() -> Bool { recording = false; return true }
         override func viewWillMove(toWindow newWindow: NSWindow?) {
             if newWindow == nil { recording = false }
         }
@@ -97,11 +103,34 @@ struct ShortcutRecorder: NSViewRepresentable {
         /// the responder chain — robust to SwiftUI hosting stealing focus.
         private func installMonitor() {
             removeMonitor()
+            pendingModifier = nil
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] ev in
                 guard let self, self.recording else { return ev }
-                if ev.type == .flagsChanged { self.needsDisplay = true; return ev }
+                if ev.type == .flagsChanged {
+                    // A modifier pressed and released ALONE is a valid
+                    // hold-to-talk key (right ⌥, fn…). Any keyDown in
+                    // between cancels that interpretation.
+                    let code = UInt32(ev.keyCode)
+                    if HotKey.Combo.modifierKeyCodes.contains(code) {
+                        let down = ev.modifierFlags.contains(HotKey.Combo.flag(for: code))
+                        Log.write("recorder: flags code=\(code) down=\(down)")
+                        if down { self.pendingModifier = code }
+                        else if self.pendingModifier == code {
+                            self.pendingModifier = nil
+                            self.combo = HotKey.Combo(keyCode: code, modifiers: 0)
+                            self.onChange?(self.combo)
+                            self.recording = false
+                            Log.write("recorder: modifier-only → \(self.combo.display)")
+                        }
+                    }
+                    self.needsDisplay = true
+                    return ev
+                }
+                self.pendingModifier = nil
+                Log.write("recorder: keyDown code=\(ev.keyCode) mods=\(ev.modifierFlags.rawValue)")
                 return self.handle(ev) ? nil : ev
             }
+            Log.write("recorder: monitor installed")
         }
         private func removeMonitor() {
             if let m = monitor { NSEvent.removeMonitor(m) }
@@ -110,6 +139,7 @@ struct ShortcutRecorder: NSViewRepresentable {
 
         /// Returns true when the event was consumed.
         private func handle(_ event: NSEvent) -> Bool {
+            defer { Log.write("recorder: handled → combo=\(combo.display) recording=\(recording)") }
             if event.keyCode == UInt16(kVK_Escape) { recording = false; return true }
             if event.keyCode == UInt16(kVK_Delete) || event.keyCode == UInt16(kVK_ForwardDelete) {
                 combo = defaultCombo; onChange?(combo); recording = false; return true
@@ -163,7 +193,7 @@ struct SettingsView: View {
                 LabeledContent("Hold to talk about clipboard image") {
                     ShortcutRecorder(combo: $settings.talkWithImageCombo, defaultCombo: .optionShiftSpace)
                 }
-                Text("Click a field, then press a combination with at least one modifier. Escape cancels; Delete restores the default. Both are hold-to-talk: press to listen, release to send.")
+                Text("Click a field, then press a key combination (⌃⌥T…) or tap a single modifier to hold on its own (right ⌥, fn — Talkify style; needs the Accessibility permission, which macOS will ask for). Escape cancels; Delete restores the default. Both are hold-to-talk: press to listen, release to send.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Images the agent hands back") {
@@ -221,5 +251,26 @@ final class SettingsWindow {
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+
+// MARK: - tiny file logger (~/Library/Logs/apiary-voice.log)
+
+enum Log {
+    nonisolated(unsafe) private static let url: URL = {
+        let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Logs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("apiary-voice.log")
+    }()
+    static func write(_ line: String) {
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"
+        let data = "\(f.string(from: Date())) \(line)\n".data(using: .utf8)!
+        if let h = try? FileHandle(forWritingTo: url) {
+            h.seekToEndOfFile(); h.write(data); try? h.close()
+        } else {
+            try? data.write(to: url)
+        }
     }
 }
