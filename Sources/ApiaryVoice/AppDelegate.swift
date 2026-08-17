@@ -80,6 +80,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var currentAgent: AgentInfo? { agents.first { $0.npub == selectedNpub } }
 
+    /// Cheap: one small file read. Swaps the client if the host moved
+    /// (new port/token after a desktop relaunch) or appeared/vanished.
+    private func refreshHostIfMoved() {
+        let now = ApiaryClient.discover()
+        switch (client?.host, now) {
+        case (nil, nil): return
+        case (nil, .some): connect()
+        case (.some, nil): client = nil; rebuildMenu()
+        case (.some(let a), .some(let b)):
+            if a.url != b.url || a.token != b.token { connect() }
+        }
+    }
+
     // MARK: talk
 
     private func beginTalk(withImage: Bool) {
@@ -107,6 +120,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hud.hide(after: 0.6)
             return
         }
+        // The desktop's port and token change on every launch — re-read
+        // discovery before each run so a restarted host is picked up.
+        refreshHostIfMoved()
         guard let client, let npub = selectedNpub else {
             flash(ClientError.noHost.localizedDescription)
             return
@@ -126,11 +142,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 hud.model.phase = .thinking("")
                 hud.relayout()
                 let started = Date()
-                let result = try await client.run(
-                    npub: npub, task: text, taskClass: "voice",
-                    attachments: image.map { [$0] } ?? []
-                ) { [weak self] ev in
+                let progress: @Sendable (String) -> Void = { [weak self] ev in
                     Task { @MainActor in self?.hud.model.phase = .thinking(ev == "thinking" ? "" : ev) }
+                }
+                let result: RunResult
+                do {
+                    result = try await client.run(npub: npub, task: text, taskClass: "voice",
+                                                  attachments: image.map { [$0] } ?? [], onEvent: progress)
+                } catch let e as URLError where e.code == .cannotConnectToHost || e.code == .networkConnectionLost {
+                    // Host restarted between discovery and run: re-read
+                    // discovery and try once more before giving up.
+                    guard let fresh = ApiaryClient.discover() else { throw e }
+                    let retry = ApiaryClient(host: fresh)
+                    self.client = retry
+                    result = try await retry.run(npub: npub, task: text, taskClass: "voice",
+                                                 attachments: image.map { [$0] } ?? [], onEvent: progress)
                 }
                 let secs = Date().timeIntervalSince(started)
                 lastReply = result.text
