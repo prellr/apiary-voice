@@ -52,6 +52,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        hud.model.onDismiss = { [weak self] in
+            self?.speaker.stop()
+            self?.hud.model.phase = .idle
+            self?.hud.hide()
+        }
         speaker.onFinished = { [weak self] in
             guard let self else { return }
             if case .speaking = self.hud.model.phase { self.hud.model.phase = .idle }
@@ -146,8 +151,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func endTalk() {
         guard recorder.isRecording else { return }
         guard let url = recorder.stop() else {
+            // A quick tap (no real utterance) is the dismiss gesture:
+            // stop speaking, drop the panel.
+            speaker.stop()
             hud.model.phase = .idle
-            hud.hide(after: 0.6)
+            hud.hide()
             return
         }
         // The desktop's port and token change on every launch — re-read
@@ -177,7 +185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 let result: RunResult
                 do {
-                    result = try await client.run(npub: npub, task: text, taskClass: "voice",
+                    result = try await client.run(npub: npub, task: Self.voiceTask(text), taskClass: "voice",
                                                   attachments: image.map { [$0] } ?? [], onEvent: progress)
                 } catch let e as URLError where e.code == .cannotConnectToHost || e.code == .networkConnectionLost {
                     // Host restarted between discovery and run: re-read
@@ -185,7 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard let fresh = ApiaryClient.discover() else { throw e }
                     let retry = ApiaryClient(host: fresh)
                     self.client = retry
-                    result = try await retry.run(npub: npub, task: text, taskClass: "voice",
+                    result = try await retry.run(npub: npub, task: Self.voiceTask(text), taskClass: "voice",
                                                  attachments: image.map { [$0] } ?? [], onEvent: progress)
                 }
                 let secs = Date().timeIntervalSince(started)
@@ -212,6 +220,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 hud.hide(after: 8)
             }
         }
+    }
+
+    /// The companion is a spoken exchange: the operator's words plus a
+    /// standing note about the medium, so replies fit the ear (short,
+    /// plain, no markdown) unless the person asks for detail. This is
+    /// instruction (operator door), so it belongs in the task itself.
+    static func voiceTask(_ spoken: String) -> String {
+        spoken
+            + "\n\n(Spoken to you through apiary-voice and read back aloud: answer in one to three "
+            + "short sentences of plain conversational text — no markdown, lists, or headers — unless "
+            + "asked for detail. If something is better shown than said, say so briefly.)"
     }
 
     private func flash(_ message: String) {

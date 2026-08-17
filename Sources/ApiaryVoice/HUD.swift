@@ -16,6 +16,8 @@ final class HUDModel: ObservableObject {
     @Published var meta: String = ""
     @Published var agentName: String = "agent"
     @Published var attachedImage: Bool = false
+    /// Set by the app: dismiss the panel and stop speaking.
+    var onDismiss: (() -> Void)?
 }
 
 struct HUDView: View {
@@ -33,6 +35,13 @@ struct HUDView: View {
                 if !model.meta.isEmpty {
                     Text(model.meta).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
                 }
+                Button { model.onDismiss?() } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss (or tap the talk key)")
             }
             if !model.heard.isEmpty {
                 Text("“\(model.heard)”")
