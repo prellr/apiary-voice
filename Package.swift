@@ -23,6 +23,7 @@ let package = Package(
                 .linkedFramework("Speech"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
+                .linkedFramework("ServiceManagement"),
             ]
         )
     ]

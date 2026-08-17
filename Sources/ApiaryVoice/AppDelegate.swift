@@ -6,6 +6,7 @@
 import AppKit
 import AVFoundation
 import Foundation
+import ServiceManagement
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -517,7 +518,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let prefs = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         prefs.target = self
         menu.addItem(prefs)
-        menu.addItem(withTitle: "Quit apiary-voice", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let login = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        login.target = self
+        switch SMAppService.mainApp.status {
+        case .enabled: login.state = .on
+        case .requiresApproval:
+            login.state = .mixed
+            login.toolTip = "Approve Apiary Voice in System Settings → General → Login Items"
+        default: login.state = .off
+        }
+        menu.addItem(login)
+        menu.addItem(withTitle: "Quit Apiary Voice", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
     }
 
@@ -639,4 +650,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     @objc private func stopSpeaking() { speaker.stop() }
     @objc private func openSettings() { SettingsWindow.shared.show() }
+    @objc private func toggleLaunchAtLogin() {
+        let service = SMAppService.mainApp
+        do {
+            if service.status == .enabled || service.status == .requiresApproval {
+                try service.unregister()
+            } else {
+                try service.register()
+            }
+        } catch {
+            flash("Could not change Launch at Login: \(error.localizedDescription)")
+        }
+        rebuildMenu()
+    }
 }

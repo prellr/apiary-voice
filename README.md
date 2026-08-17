@@ -43,9 +43,16 @@ Requires macOS 26 on Apple Silicon and a running Apiary desktop (it writes
 `~/.apiary/desktop.json`, which is how the companion finds the host).
 
 ```bash
-./scripts/bundle.sh
-open build/apiary-voice.app
+./scripts/install.sh
 ```
+
+This builds and signs `Apiary Voice.app`, installs it in
+`~/Applications`, and launches it normally. Use **Launch at Login** in the
+menu-bar menu for automatic startup through macOS Login Items; the companion
+does not need a launchd agent.
+
+For a build artifact without installing it, run `./scripts/bundle.sh` and
+open `build/Apiary Voice.app`.
 
 First launch asks for microphone access. Pick an agent from the menu-bar
 menu (ratified agents only; the active one is chosen by default). Toggle
