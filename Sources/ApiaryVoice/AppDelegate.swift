@@ -258,6 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !busy, liveStart == nil else { return }
         sessionKind = kind
         speaker.stop()
+        if speakReplies { speaker.warm() }
         if kind == .tap {
             ensureSessionVAD()
             // Nobody spoke: cancel rather than listen forever.

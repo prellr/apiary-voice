@@ -43,6 +43,19 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
     /// the generation moved on must not touch the (new) queue.
     private var generation = 0
 
+    /// Wake the Kokoro server's GPU while the human is still talking and
+    /// the model is thinking: idle for >5s, its first synthesis costs
+    /// 1.4–2.1s instead of 0.3s — the visible gap between text and voice.
+    /// Fire-and-forget; the result is discarded.
+    func warm() {
+        guard Settings.shared.voiceEngine == .kokoro else { return }
+        let base = Settings.shared.kokoroURL.trimmingCharacters(in: .whitespaces)
+        let voice = Settings.shared.kokoroVoice
+        Task.detached(priority: .utility) {
+            _ = await Speaker.fetchKokoro(base: base, voice: voice, text: "Okay.")
+        }
+    }
+
     /// Begin a streamed reply: subsequent `feed` calls add text.
     func beginStream() {
         stop()

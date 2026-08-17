@@ -18,6 +18,12 @@ final class HUDModel: ObservableObject {
     @Published var attachedImage: Bool = false
     /// Set by the app: dismiss the panel and stop speaking.
     var onDismiss: (() -> Void)?
+    /// Thin bar: header only (dot, name, one-line status), no transcript
+    /// or reply body. Remembered.
+    @Published var compact: Bool = UserDefaults.standard.bool(forKey: "hudCompact") {
+        didSet { UserDefaults.standard.set(compact, forKey: "hudCompact"); onLayoutChange?() }
+    }
+    var onLayoutChange: (() -> Void)?
 }
 
 struct HUDView: View {
@@ -31,10 +37,22 @@ struct HUDView: View {
                 if model.attachedImage {
                     Image(systemName: "photo").font(.system(size: 12)).foregroundStyle(.secondary)
                 }
+                if model.compact, !compactLine.isEmpty {
+                    Text(compactLine)
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.tail)
+                }
                 Spacer()
-                if !model.meta.isEmpty {
+                if !model.meta.isEmpty, !model.compact {
                     Text(model.meta).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
                 }
+                Button { model.compact.toggle() } label: {
+                    Image(systemName: model.compact ? "chevron.down.circle" : "chevron.up.circle")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(model.compact ? "Expand" : "Collapse to a thin bar")
                 Button { model.onDismiss?() } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 14))
@@ -43,12 +61,12 @@ struct HUDView: View {
                 .buttonStyle(.plain)
                 .help("Dismiss (or tap the talk key)")
             }
-            if !model.heard.isEmpty {
+            if !model.heard.isEmpty, !model.compact {
                 Text("“\(model.heard)”")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
                     .lineLimit(3)
             }
-            if !model.reply.isEmpty {
+            if !model.reply.isEmpty, !model.compact {
                 ScrollView {
                     Text(model.reply)
                         .font(.system(size: 13))
@@ -62,6 +80,15 @@ struct HUDView: View {
         .frame(width: 460, alignment: .leading)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.white.opacity(0.12)))
+    }
+
+    /// One line for the thin bar: the reply while there is one, else what
+    /// was heard.
+    private var compactLine: String {
+        let r = model.reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !r.isEmpty { return "— " + r.replacingOccurrences(of: "\n", with: " ") }
+        let h = model.heard.trimmingCharacters(in: .whitespacesAndNewlines)
+        return h.isEmpty ? "" : "“\(h)”"
     }
 
     private var headline: String {
@@ -93,6 +120,9 @@ final class HUD {
     private var hideTimer: Timer?
 
     func show() {
+        if model.onLayoutChange == nil {
+            model.onLayoutChange = { [weak self] in self?.relayout() }
+        }
         if panel == nil {
             let p = NSPanel(contentRect: .zero,
                             styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
