@@ -88,15 +88,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             flash("Holding a single modifier key needs Accessibility access — allow apiary-voice in System Settings → Privacy & Security → Accessibility, then relaunch.")
         }
         talkKey = HotKey(s.talkCombo)
-        talkKey?.onPress = { [weak self] in self?.beginTalk(withImage: false) }
-        talkKey?.onRelease = { [weak self] in self?.endTalk() }
+        wire(talkKey!, mode: s.talkMode, withImage: false)
         // A second key equal to the first would shadow it — skip it then.
         if s.talkWithImageCombo != s.talkCombo {
             talkWithImageKey = HotKey(s.talkWithImageCombo)
-            talkWithImageKey?.onPress = { [weak self] in self?.beginTalk(withImage: true) }
-            talkWithImageKey?.onRelease = { [weak self] in self?.endTalk() }
+            wire(talkWithImageKey!, mode: s.talkWithImageMode, withImage: true)
         } else {
             talkWithImageKey = nil
+        }
+    }
+
+    /// Hold: press listens, release sends. Double-tap: tap-tap toggles
+    /// listening on; a lone tap while listening sends (so does tap-tap).
+    private func wire(_ key: HotKey, mode: HotKey.Mode, withImage: Bool) {
+        key.mode = mode
+        key.onPress = { [weak self] in self?.beginTalk(withImage: withImage) }
+        key.onRelease = { [weak self] in self?.endTalk() }
+        key.onDoubleTap = { [weak self] in
+            guard let self else { return }
+            if self.liveStart != nil { self.endTalk() } else { self.beginTalk(withImage: withImage) }
+        }
+        key.onSingleTap = { [weak self] in
+            guard let self else { return }
+            if self.liveStart != nil { self.endTalk() }
+            else if self.speaker.isSpeaking { self.speaker.stop(); self.hud.hide() } // tap = hush
         }
     }
 
@@ -351,8 +366,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Hold \(Settings.shared.talkCombo.display) to talk", action: nil, keyEquivalent: "")
-        menu.addItem(withTitle: "Hold \(Settings.shared.talkWithImageCombo.display) to talk about clipboard image", action: nil, keyEquivalent: "")
+        let s = Settings.shared
+        let how = { (m: HotKey.Mode, c: HotKey.Combo) -> String in
+            m == .hold ? "Hold \(c.display)" : "Double-tap \(c.display)"
+        }
+        menu.addItem(withTitle: "\(how(s.talkMode, s.talkCombo)) to talk", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "\(how(s.talkWithImageMode, s.talkWithImageCombo)) to talk about clipboard image", action: nil, keyEquivalent: "")
         let om = NSMenuItem(title: "Open mic (hands-free, Silero VAD)", action: #selector(toggleOpenMic), keyEquivalent: "m")
         om.state = openMicOn ? .on : .off
         om.target = self

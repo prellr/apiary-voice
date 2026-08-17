@@ -14,6 +14,12 @@ final class Settings: ObservableObject {
 
     @Published var talkCombo: HotKey.Combo { didSet { save("talkKey", talkCombo) } }
     @Published var talkWithImageCombo: HotKey.Combo { didSet { save("talkImageKey", talkWithImageCombo) } }
+    @Published var talkMode: HotKey.Mode {
+        didSet { UserDefaults.standard.set(talkMode.rawValue, forKey: "talkMode"); onHotKeysChanged?() }
+    }
+    @Published var talkWithImageMode: HotKey.Mode {
+        didSet { UserDefaults.standard.set(talkWithImageMode.rawValue, forKey: "talkImageMode"); onHotKeysChanged?() }
+    }
     @Published var downloadsFolder: URL { didSet { UserDefaults.standard.set(downloadsFolder.path, forKey: "downloads") } }
 
     /// Reply voice: the system synthesizer, or a local Kokoro server
@@ -34,6 +40,8 @@ final class Settings: ObservableObject {
     private init() {
         talkCombo = Settings.load("talkKey") ?? .optionSpace
         talkWithImageCombo = Settings.load("talkImageKey") ?? .optionShiftSpace
+        talkMode = HotKey.Mode(rawValue: UserDefaults.standard.string(forKey: "talkMode") ?? "") ?? .hold
+        talkWithImageMode = HotKey.Mode(rawValue: UserDefaults.standard.string(forKey: "talkImageMode") ?? "") ?? .hold
         downloadsFolder = UserDefaults.standard.string(forKey: "downloads").map { URL(fileURLWithPath: $0) }
             ?? Settings.defaultDownloads
         voiceEngine = VoiceEngine(rawValue: UserDefaults.standard.string(forKey: "voiceEngine") ?? "") ?? .system
@@ -197,13 +205,27 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("Shortcuts") {
-                LabeledContent("Hold to talk") {
-                    ShortcutRecorder(combo: $settings.talkCombo, defaultCombo: .optionSpace)
+                LabeledContent("Talk") {
+                    HStack {
+                        ShortcutRecorder(combo: $settings.talkCombo, defaultCombo: .optionSpace)
+                        Picker("", selection: $settings.talkMode) {
+                            Text("Hold").tag(HotKey.Mode.hold)
+                            Text("Double-tap").tag(HotKey.Mode.doubleTap)
+                        }
+                        .labelsHidden().frame(width: 120)
+                    }
                 }
-                LabeledContent("Hold to talk about clipboard image") {
-                    ShortcutRecorder(combo: $settings.talkWithImageCombo, defaultCombo: .optionShiftSpace)
+                LabeledContent("Talk about clipboard image") {
+                    HStack {
+                        ShortcutRecorder(combo: $settings.talkWithImageCombo, defaultCombo: .optionShiftSpace)
+                        Picker("", selection: $settings.talkWithImageMode) {
+                            Text("Hold").tag(HotKey.Mode.hold)
+                            Text("Double-tap").tag(HotKey.Mode.doubleTap)
+                        }
+                        .labelsHidden().frame(width: 120)
+                    }
                 }
-                Text("Click a field, then press a key combination (⌃⌥T…) or tap a single modifier to hold on its own (right ⌥, fn — Talkify style; needs the Accessibility permission, which macOS will ask for). Escape cancels; Delete restores the default. Both are hold-to-talk: press to listen, release to send.")
+                Text("Click a field, then press a key combination (⌃⌥T…) or tap a single modifier to use on its own (left ⌃, right ⌥, fn — needs the Accessibility permission, which macOS will ask for). Escape cancels; Delete restores the default.\n\nHold: press to listen, release to send. Double-tap: tap the key twice to start listening hands-free; a single tap (or another double-tap) sends.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Reply voice") {

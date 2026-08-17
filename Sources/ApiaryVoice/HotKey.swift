@@ -118,9 +118,49 @@ final class HotKey {
     private static var registry: [UInt32: HotKey] = [:]
     private static var nextId: UInt32 = 1
 
+    /// How the key is used: HOLD (press = listen, release = send) or
+    /// DOUBLE-TAP (tap-tap = start listening hands-free; a later single tap
+    /// or tap-tap = send). Both work for key combos and lone modifiers.
+    enum Mode: String, CaseIterable { case hold, doubleTap }
+
     let combo: Combo
+    var mode: Mode = .hold
+    /// Hold mode.
     var onPress: (() -> Void)?
     var onRelease: (() -> Void)?
+    /// Double-tap mode.
+    var onDoubleTap: (() -> Void)?
+    var onSingleTap: (() -> Void)?
+
+    private var lastRelease: Date?
+    private var pendingSingle: DispatchWorkItem?
+    static let doubleTapWindow: TimeInterval = 0.4
+
+    /// Raw press/release from either backend, routed by mode.
+    fileprivate func pressed() {
+        if mode == .hold { onPress?() }
+    }
+    fileprivate func released() {
+        switch mode {
+        case .hold:
+            onRelease?()
+        case .doubleTap:
+            let now = Date()
+            if let last = lastRelease, now.timeIntervalSince(last) < HotKey.doubleTapWindow {
+                pendingSingle?.cancel(); pendingSingle = nil
+                lastRelease = nil
+                onDoubleTap?()
+            } else {
+                lastRelease = now
+                let w = DispatchWorkItem { [weak self] in
+                    self?.pendingSingle = nil
+                    self?.onSingleTap?()
+                }
+                pendingSingle = w
+                DispatchQueue.main.asyncAfter(deadline: .now() + HotKey.doubleTapWindow, execute: w)
+            }
+        }
+    }
 
     init(_ combo: Combo) {
         self.combo = combo
@@ -147,6 +187,8 @@ final class HotKey {
 
     private static var flagsMonitorsInstalled = false
     private static var held: Set<UInt32> = []
+    /// Modifier presses that modified another key (⌃C) are not taps.
+    private static var usedAsModifier: Set<UInt32> = []
 
     static var accessibilityTrusted: Bool { AXIsProcessTrusted() }
 
@@ -168,19 +210,28 @@ final class HotKey {
                 let was = held.contains(code)
                 if down && !was {
                     held.insert(code)
+                    usedAsModifier.remove(code)
                     for hk in registry.values where hk.combo.isModifierOnly && hk.combo.keyCode == code {
-                        hk.onPress?()
+                        hk.pressed()
                     }
                 } else if !down && was {
                     held.remove(code)
+                    let tainted = usedAsModifier.remove(code) != nil
                     for hk in registry.values where hk.combo.isModifierOnly && hk.combo.keyCode == code {
-                        hk.onRelease?()
+                        if hk.mode == .hold || !tainted { hk.released() }
                     }
                 }
             }
         }
         NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: handle)
         NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { ev in handle(ev); return ev }
+        // Any key pressed while a modifier is held taints that modifier's
+        // press: ⌃C ⌃V is two shortcuts, not a double-tap.
+        let keyed: (NSEvent) -> Void = { _ in
+            Task { @MainActor in usedAsModifier.formUnion(held) }
+        }
+        NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: keyed)
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in keyed(ev); return ev }
     }
 
     private static func installHandlerOnce() {
@@ -200,8 +251,8 @@ final class HotKey {
             // actor and look the key up there.
             Task { @MainActor in
                 guard let hk = HotKey.registry[keyId] else { return }
-                if kind == UInt32(kEventHotKeyPressed) { hk.onPress?() }
-                else if kind == UInt32(kEventHotKeyReleased) { hk.onRelease?() }
+                if kind == UInt32(kEventHotKeyPressed) { hk.pressed() }
+                else if kind == UInt32(kEventHotKeyReleased) { hk.released() }
             }
             return noErr
         }, types.count, &types, nil, nil)
