@@ -1,11 +1,15 @@
 // Voice out, on this Mac: AVSpeechSynthesizer. Nothing leaves the machine.
 
 import AVFoundation
+import FluidAudio
 import Foundation
 
 @MainActor
 final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
     private let synth = AVSpeechSynthesizer()
+    private let nativeKokoro = KokoroAneManager()
+    private var nativeKokoroReady = false
+    private var nativeKokoroInit: Task<Void, Never>?
     var onFinished: (() -> Void)?
     var voiceIdentifier: String? {
         get { UserDefaults.standard.string(forKey: "voice") }
@@ -15,6 +19,9 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
     override init() {
         super.init()
         synth.delegate = self
+        if Settings.shared.voiceEngine == .kokoro {
+            prepareNativeKokoro()
+        }
     }
 
     /// Highest-quality English voice on the machine (Premium > Enhanced >
@@ -31,28 +38,39 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
 
     // MARK: sentence queue (streaming replies)
     //
-    // Deltas arrive faster than speech; sentences are cut at punctuation,
-    // synthesized as soon as they exist (Kokoro fetches run concurrently
-    // so sentence N+1 is ready while N plays), and played in order. The
-    // system voice queues natively.
+    // Deltas arrive faster than speech; sentences are cut at punctuation
+    // and played in order. Kokoro runs one MPS synthesis at a time: starting
+    // every sentence concurrently makes each request slower and can leave
+    // cancelled work occupying the GPU after the user interrupts.
     private var pendingText = ""
-    private var queue: [Task<Data?, Never>] = []
+    private var queue: [String] = []
     private var playing = false
     private var streamOpen = false
     /// Bumped by stop()/beginStream(); a pump awaiting a fetch that finds
     /// the generation moved on must not touch the (new) queue.
     private var generation = 0
 
-    /// Wake the Kokoro server's GPU while the human is still talking and
-    /// the model is thinking: idle for >5s, its first synthesis costs
-    /// 1.4–2.1s instead of 0.3s — the visible gap between text and voice.
-    /// Fire-and-forget; the result is discarded.
+    /// Keep the CoreML Kokoro chain resident while the human is talking.
+    /// Initialization downloads only on first use and never synthesizes
+    /// discarded audio.
     func warm() {
         guard Settings.shared.voiceEngine == .kokoro else { return }
-        let base = Settings.shared.kokoroURL.trimmingCharacters(in: .whitespaces)
-        let voice = Settings.shared.kokoroVoice
-        Task.detached(priority: .utility) {
-            _ = await Speaker.fetchKokoro(base: base, voice: voice, text: "Okay.")
+        prepareNativeKokoro()
+    }
+
+    private func prepareNativeKokoro() {
+        guard nativeKokoroInit == nil else { return }
+        let manager = nativeKokoro
+        let started = Date()
+        nativeKokoroInit = Task { [weak self] in
+            do {
+                try await manager.initialize(preloadVoices: ["af_heart"])
+                guard !Task.isCancelled, let self else { return }
+                self.nativeKokoroReady = true
+                Log.write(String(format: "kokoro-coreml: ready after %.2fs", Date().timeIntervalSince(started)))
+            } catch {
+                Log.write("kokoro-coreml: unavailable; using service fallback: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -98,7 +116,13 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
             seen += 1
             if seen >= 24, ".!?…".contains(c) {
                 let next = s.index(after: i)
-                if next == s.endIndex { return nil } // wait for more; may be mid-number
+                if next == s.endIndex {
+                    // A completed short answer often arrives in only one or
+                    // two deltas. Start synthesis at terminal punctuation
+                    // instead of waiting for the stream's Finished event.
+                    if c == ".", i > s.startIndex, s[s.index(before: i)].isNumber { return nil }
+                    return next
+                }
                 if s[next].isWhitespace || s[next] == "\n" { return next }
             }
             i = s.index(after: i)
@@ -108,9 +132,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
 
     private func enqueue(_ sentence: String) {
         if Settings.shared.voiceEngine == .kokoro {
-            let base = Settings.shared.kokoroURL.trimmingCharacters(in: .whitespaces)
-            let voice = Settings.shared.kokoroVoice
-            queue.append(Task { await Speaker.fetchKokoro(base: base, voice: voice, text: sentence) })
+            queue.append(sentence)
             pumpQueue()
         } else {
             speakSystem(sentence) // AVSpeechSynthesizer queues utterances itself
@@ -118,13 +140,24 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
     }
 
     private func pumpQueue() {
-        guard !playing, let next = queue.first else { return }
+        guard !playing, let sentence = queue.first else { return }
         playing = true
         let gen = generation
-        Task { [weak self] in
-            let data = await next.value
+        let base = Settings.shared.kokoroURL.trimmingCharacters(in: .whitespaces)
+        let voice = Settings.shared.kokoroVoice
+        let native = nativeKokoro
+        let useNative = nativeKokoroReady && voice == "af_heart"
+        let started = Date()
+        kokoroTask = Task { [weak self] in
+            let data: Data?
+            if useNative {
+                data = try? await native.synthesize(text: sentence, voice: voice)
+            } else {
+                data = await Speaker.fetchKokoro(base: base, voice: voice, text: sentence)
+            }
             guard let self, self.generation == gen else { return } // stopped meanwhile
             if !self.queue.isEmpty { self.queue.removeFirst() }
+            Log.write(String(format: "kokoro %@ sentence ready in %.3fs (%d chars)", useNative ? "CoreML" : "service", Date().timeIntervalSince(started), sentence.count))
             if let d = data, let p = try? AVAudioPlayer(data: d) {
                 p.delegate = self
                 self.player = p
@@ -134,7 +167,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
                 // Kokoro unavailable: fall back to the system voice for this
                 // sentence so the stream continues audibly.
                 self.playing = false
-                self.speakSystem("")
+                self.speakSystem(sentence)
                 self.pumpQueue()
             }
         }
@@ -172,7 +205,6 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
         generation &+= 1
         if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
         kokoroTask?.cancel(); kokoroTask = nil
-        for t in queue { t.cancel() }
         queue.removeAll()
         pendingText = ""
         streamOpen = false
@@ -188,20 +220,17 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
     private func speakViaKokoro(_ text: String) {
         let base = Settings.shared.kokoroURL.trimmingCharacters(in: .whitespaces)
         let voice = Settings.shared.kokoroVoice
-        guard let url = URL(string: base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/audio/speech") else {
-            speakSystem(text); return
-        }
+        let native = nativeKokoro
+        let useNative = nativeKokoroReady && voice == "af_heart"
         kokoroTask = Task { [weak self] in
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "content-type")
-            req.timeoutInterval = 30
-            req.httpBody = try? JSONSerialization.data(withJSONObject: [
-                "input": text, "voice": voice, "response_format": "wav",
-            ])
             do {
-                let (data, resp) = try await URLSession.shared.data(for: req)
-                guard let http = resp as? HTTPURLResponse, http.statusCode == 200, !data.isEmpty else {
+                let data: Data?
+                if useNative {
+                    data = try await native.synthesize(text: text, voice: voice)
+                } else {
+                    data = await Speaker.fetchKokoro(base: base, voice: voice, text: text)
+                }
+                guard let data, !data.isEmpty else {
                     throw URLError(.badServerResponse)
                 }
                 guard !Task.isCancelled, let self else { return }

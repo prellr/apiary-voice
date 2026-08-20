@@ -20,7 +20,7 @@ final class VAD {
     private var consumer: Task<Void, Never>?
     private(set) var isActive = false
 
-    /// Mic → 16 kHz mono float → 4096-sample (256 ms) chunks, on the audio
+    /// Mic → 16 kHz mono float → 2048-sample (128 ms) chunks, on the audio
     /// thread; chunks are handed to the async VAD consumer via a stream.
     final class Chunker: @unchecked Sendable {
         let converter: AVAudioConverter
@@ -49,9 +49,9 @@ final class VAD {
             }
             lock.lock()
             pending.append(contentsOf: UnsafeBufferPointer(start: ch, count: Int(conv.frameLength)))
-            while pending.count >= 4096 {
-                let chunk = Array(pending[0..<4096])
-                pending.removeFirst(4096)
+            while pending.count >= 2048 {
+                let chunk = Array(pending[0..<2048])
+                pending.removeFirst(2048)
                 chunks += 1
                 if chunks == 1 { Log.write("vad: first chunk reached the model") }
                 out.yield(chunk)
@@ -60,7 +60,7 @@ final class VAD {
         }
     }
 
-    func start(minSilence: Double = 0.7) async throws {
+    func start(minSilence: Double = 0.4) async throws {
         if isActive { return }
         if manager == nil {
             Log.write("vad: loading VadManager (first use downloads the CoreML model)")
@@ -87,7 +87,7 @@ final class VAD {
         consumer = Task { [weak self] in
             var state = await mgr.makeStreamState()
             var seg = VadSegmentationConfig.default
-            seg.minSpeechDuration = 0.2
+            seg.minSpeechDuration = 0.18
             seg.minSilenceDuration = minSilence
             for await chunk in stream {
                 if Task.isCancelled { break }

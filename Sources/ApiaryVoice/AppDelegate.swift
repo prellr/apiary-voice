@@ -17,6 +17,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let vad = VAD()
     private let events = EventStream()
     private var openMicOn = false
+    private var openMicPreference: Bool {
+        get { UserDefaults.standard.bool(forKey: "openMic") }
+        set { UserDefaults.standard.set(newValue, forKey: "openMic") }
+    }
     private var vadTalking = false
     /// Who started the current listening session — decides who ends it.
     /// hold: key release. tap/vad: Silero speechEnd (or a tap).
@@ -33,6 +37,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var agents: [AgentInfo] = []
     private var pendingImage: RunAttachment?
     private var busy = false
+    private var responseTask: Task<Void, Never>?
+    private var responseGeneration = 0
     private var lastReply: String = ""
 
     private var selectedNpub: String? {
@@ -67,9 +73,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         vad.onEvent = { [weak self] ev in self?.vadEvent(ev) }
+        vad.onProbability = { [weak self] probability in
+            self?.hud.model.voiceLevel = Double(probability)
+        }
         hud.model.onDismiss = { [weak self] in
             self?.speaker.stop()
             self?.hud.model.phase = .idle
+            self?.hud.model.interactionHint = ""
             self?.hud.hide()
         }
         speaker.onFinished = { [weak self] in
@@ -83,13 +93,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         events.onEvent = { [weak self] ev in self?.hostEvent(ev) }
         events.onStatus = { [weak self] _ in self?.rebuildMenu() }
         events.start()
+        // Prepare Apple's entirely local speech model before the first turn.
+        // Restored open-mic mode waits for this so its first detected phrase
+        // is never spent loading inference resources.
+        Task { [weak self] in
+            guard let self else { return }
+            await self.live.prewarm()
+            if self.openMicPreference { self.setOpenMic(true) }
+        }
         // Debug: APIARY_VOICE_OPENMIC=1 turns open mic on at launch (so a
         // terminal run can reproduce startup problems without the menu).
         if ProcessInfo.processInfo.environment["APIARY_VOICE_OPENMIC"] == "1" {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.setOpenMic(true) }
+            openMicPreference = true
         }
         LiveTranscriber.requestMicAccess { ok in
             Task { @MainActor in if !ok { self.flash("Microphone access is off — enable it in System Settings → Privacy → Microphone.") } }
+        }
+        if let phase = ProcessInfo.processInfo.environment["APIARY_VOICE_HUD_PREVIEW"] {
+            showHUDPreview(phase)
+        }
+    }
+
+    /// Developer-only visual check. It is inert unless the environment
+    /// variable is explicitly present and never makes a host request.
+    private func showHUDPreview(_ phase: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        hud.model.agentName = "Scout"
+        hud.model.heard = "Can you compare the two proposals and tell me which one is easier to maintain?"
+        hud.model.reply = "The second proposal is easier to maintain. It has fewer moving parts, keeps authorization in one place, and leaves the fast voice path alone."
+        hud.model.meta = "first word 0.8s · 2.1s"
+        hud.model.interactionHint = "Talk again to interrupt"
+        hud.model.phase = switch phase {
+        case "listening": .listening
+        case "thinking": .thinking("reviewing proposals")
+        case "error": .error
+        default: .speaking
+        }
+        if phase == "listening" { hud.model.reply = "" }
+        if phase == "thinking" { hud.model.reply = "" }
+        if phase == "error" {
+            hud.model.heard = ""
+            hud.model.reply = "The Apiary host did not respond. Check that the desktop app is running, then try again."
+        }
+        hud.model.compact = false
+        hud.show()
+        if let output = ProcessInfo.processInfo.environment["APIARY_VOICE_HUD_PREVIEW_OUTPUT"] {
+            DispatchQueue.main.async { [weak self] in
+                try? self?.hud.renderPreview(to: URL(fileURLWithPath: output))
+            }
         }
     }
 
@@ -198,6 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hud.model.meta = "\(agent) · routine \(routine)"
             hud.model.agentName = agent
             hud.model.phase = .speaking
+            hud.model.interactionHint = "Talk again to interrupt"
             lastReply = text
             hud.show(); hud.relayout()
             if speakReplies, liveStart == nil, !busy {
@@ -215,6 +267,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setOpenMic(_ on: Bool) {
         openMicOn = on
+        openMicPreference = on
+        hud.model.voiceLevel = 0
         if on {
             Log.write("openmic: starting")
             Task {
@@ -223,6 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     Log.write("openmic: vad started")
                     hud.model.phase = .idle
                     hud.model.heard = ""; hud.model.reply = ""; hud.model.meta = "open mic — just talk"
+                    hud.model.interactionHint = "Open mic is ready — just talk"
                     hud.show(); hud.hide(after: 3)
                 } catch {
                     openMicOn = false
@@ -243,8 +298,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch ev {
         case .speechStart:
             idleCancel?.cancel(); idleCancel = nil
-            // Talking over the agent interrupts it (barge-in).
+            // Talking over the agent interrupts both playback and the
+            // client-side stream, then immediately opens a new turn. The
+            // host may finish its already-admitted inference for accounting,
+            // but stale deltas can no longer reach this conversation.
             if speaker.isSpeaking { speaker.stop() }
+            if openMicOn, busy, liveStart == nil {
+                responseGeneration &+= 1
+                responseTask?.cancel()
+                responseTask = nil
+                busy = false
+                Log.write("vad: barge-in cancelled the active response")
+            }
             // A hands-free session (double-tap) is already listening; open
             // mic starts one now.
             guard openMicOn, !busy, liveStart == nil else { return }
@@ -313,6 +378,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hud.model.heard = ""
         hud.model.reply = ""
         hud.model.meta = ""
+        hud.model.interactionHint = switch kind {
+        case .hold: "Release the talk key to send"
+        case .tap: "Pause or tap the talk key to send"
+        case .vad: "Pause when you are finished"
+        }
         hud.show()
         live.onPartial = { [weak self] text in
             self?.hud.model.heard = text
@@ -332,6 +402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             _ = await live.stop()
             hud.model.phase = .idle
             hud.model.meta = "no speech heard"
+            hud.model.interactionHint = "No speech heard"
             hud.hide(after: 1.5)
             releaseSessionVAD()
             settleMic()
@@ -351,9 +422,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let image = pendingImage
         pendingImage = nil
         busy = true
+        responseGeneration &+= 1
+        let responseID = responseGeneration
         hud.model.phase = .transcribing
-        Task {
-            defer { busy = false }
+        hud.model.voiceLevel = 0
+        hud.model.interactionHint = "Finishing your sentence locally"
+        responseTask = Task {
+            defer {
+                if responseGeneration == responseID {
+                    busy = false
+                    responseTask = nil
+                }
+            }
             // A release can beat the analyzer spin-up; wait for it.
             guard await starting.value, live.isRunning else {
                 hud.model.phase = .idle; hud.hide(); return
@@ -378,10 +458,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             do {
                 hud.model.heard = text
                 hud.model.phase = .thinking("")
+                hud.model.interactionHint = openMicOn ? "Speak to interrupt" : "Waiting for \(hud.model.agentName)"
                 hud.relayout()
                 let started = Date()
                 let progress: @Sendable (String) -> Void = { [weak self] ev in
-                    Task { @MainActor in self?.hud.model.phase = .thinking(ev == "thinking" ? "" : ev) }
+                    Task { @MainActor in
+                        guard let self, self.responseGeneration == responseID else { return }
+                        self.hud.model.phase = .thinking(ev == "thinking" ? "" : ev)
+                    }
                 }
                 // Streaming: the reply text grows in the HUD as it arrives
                 // and the speaker starts on the first full sentence — the
@@ -391,11 +475,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if wantSpeech { speaker.beginStream() }
                 let onDelta: @Sendable (String) -> Void = { [weak self] d in
                     Task { @MainActor in
-                        guard let self else { return }
+                        guard let self, self.responseGeneration == responseID else { return }
                         if self.firstDeltaAt == nil {
                             self.firstDeltaAt = Date()
                             self.hud.model.reply = ""
                             self.hud.model.phase = wantSpeech ? .speaking : .thinking("")
+                            self.hud.model.interactionHint = wantSpeech ? "Talk again to interrupt" : "Reply arriving live"
                         }
                         self.hud.model.reply += d
                         self.hud.relayout()
@@ -430,17 +515,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 hud.relayout()
                 if wantSpeech, !result.text.isEmpty {
                     hud.model.phase = .speaking
+                    hud.model.interactionHint = "Talk again to interrupt"
                     speaker.endStream() // speaks the tail; onFinished hides the HUD
                 } else {
                     speaker.stop()
                     hud.model.phase = .idle
+                    hud.model.interactionHint = ""
                     hud.hide(after: 8)
                 }
                 rebuildMenu()
+            } catch is CancellationError {
+                Log.write("talk: response cancelled")
+            } catch let error as URLError where error.code == .cancelled {
+                Log.write("talk: response stream cancelled")
             } catch {
                 Log.write("talk: run error: \(error.localizedDescription)")
                 hud.model.phase = .error
                 hud.model.reply = error.localizedDescription
+                hud.model.interactionHint = "Review this message, then try again"
                 hud.relayout()
                 hud.hide(after: 8)
             }
@@ -462,6 +554,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hud.model.phase = .error
         hud.model.heard = ""
         hud.model.reply = message
+        hud.model.voiceLevel = 0
+        hud.model.interactionHint = "Review this message, then try again"
         hud.show()
         hud.relayout()
         hud.hide(after: 5)

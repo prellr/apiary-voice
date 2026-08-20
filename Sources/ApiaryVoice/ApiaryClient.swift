@@ -67,6 +67,20 @@ final class ApiaryClient: Sendable {
     let host: Host
     init(host: Host) { self.host = host }
 
+    /// Deterministic, local admission gate: ordinary spoken conversation
+    /// skips connector negotiation, while explicit research/action language
+    /// retains the agent's governed tools. This only selects whether already
+    /// ratified capabilities are offered; it cannot grant a new one.
+    private static func voiceRequestsTools(_ task: String) -> Bool {
+        let text = task.lowercased()
+        return [
+            "search the web", "web search", "look up", "find online", "research ",
+            "browse ", "http://", "https://", "send ", "post ", "publish ",
+            "save to", "write to", "create a file", "update my", "read my",
+            "in obsidian", "from obsidian",
+        ].contains { text.contains($0) }
+    }
+
     private func request(_ path: String, method: String = "GET", body: Data? = nil) -> URLRequest {
         var r = URLRequest(url: host.url.appendingPathComponent(path))
         r.httpMethod = method
@@ -102,8 +116,18 @@ final class ApiaryClient: Sendable {
              attachments: [RunAttachment] = [],
              onEvent: @escaping @Sendable (String) -> Void,
              onDelta: (@Sendable (String) -> Void)? = nil) async throws -> RunResult {
-        struct Body: Encodable { let task: String; let `class`: String; let attachments: [RunAttachment] }
-        let body = try JSONEncoder().encode(Body(task: task, class: taskClass, attachments: attachments))
+        struct Body: Encodable {
+            let task: String
+            let `class`: String
+            let attachments: [RunAttachment]
+            let disable_tools: Bool
+        }
+        let body = try JSONEncoder().encode(Body(
+            task: task,
+            class: taskClass,
+            attachments: attachments,
+            disable_tools: taskClass == "voice" && !Self.voiceRequestsTools(task)
+        ))
         let req = request("/api/agents/\(npub)/run", method: "POST", body: body)
         let (bytes, resp) = try await URLSession.shared.bytes(for: req)
         guard let http = resp as? HTTPURLResponse else { throw ClientError.badResponse }
